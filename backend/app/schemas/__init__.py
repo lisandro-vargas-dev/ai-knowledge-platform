@@ -10,7 +10,10 @@ from app.schemas.chat import (
     UsageInfo,
 )
 from app.schemas.document import (
+    DocumentChunkListResponse,
+    DocumentChunkResponse,
     DocumentCreate,
+    DocumentDetailResponse,
     DocumentListResponse,
     DocumentResponse,
 )
@@ -25,7 +28,10 @@ __all__ = [
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatMessage",
+    "DocumentChunkListResponse",
+    "DocumentChunkResponse",
     "DocumentCreate",
+    "DocumentDetailResponse",
     "DocumentListResponse",
     "DocumentResponse",
     "ErrorResponse",

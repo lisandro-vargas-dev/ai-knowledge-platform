@@ -1,0 +1,265 @@
+"""Integration tests for Document ingestion and management REST endpoints."""
+
+from __future__ import annotations
+
+import io
+import uuid
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
+from tests.test_text_extractor import _make_sample_pdf
+
+pytestmark = pytest.mark.anyio
+
+
+class TestDocumentUploadAndIngestion:
+    """Tests for POST /workspaces/{workspace_id}/documents/upload."""
+
+    async def test_upload_txt_document_success(self, async_client: AsyncClient) -> None:
+        # Create workspace
+        ws_res = await async_client.post("/workspaces", json={"name": "Ingestion WS"})
+        workspace_id = ws_res.json()["id"]
+
+        # Upload TXT file
+        content = b"FastAPI provides fast, modern, typed Python API development."
+        files = {"file": ("guide.txt", content, "text/plain")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+
+        assert res.status_code == 201
+        data = res.json()
+        assert data["filename"] == "guide.txt"
+        assert data["file_type"] == "txt"
+        assert data["status"] == "indexed"
+        assert data["error_message"] is None
+        assert "id" in data
+
+    async def test_upload_markdown_document_success(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "MD Workspace"})
+        workspace_id = ws_res.json()["id"]
+
+        content = b"# Architecture\n\nModular design with SQLite and PostgreSQL."
+        files = {"file": ("architecture.md", content, "text/markdown")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+
+        assert res.status_code == 201
+        data = res.json()
+        assert data["filename"] == "architecture.md"
+        assert data["file_type"] == "md"
+        assert data["status"] == "indexed"
+
+    async def test_upload_pdf_document_success(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "PDF Workspace"})
+        workspace_id = ws_res.json()["id"]
+
+        pdf_bytes = _make_sample_pdf("Extracted from valid PDF in test")
+        files = {"file": ("manual.pdf", pdf_bytes, "application/pdf")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+
+        assert res.status_code == 201
+        data = res.json()
+        assert data["filename"] == "manual.pdf"
+        assert data["file_type"] == "pdf"
+        assert data["status"] == "indexed"
+
+    async def test_upload_unsupported_file_type_rejected(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Test WS"})
+        workspace_id = ws_res.json()["id"]
+
+        files = {"file": ("malware.exe", b"binary executable", "application/octet-stream")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        assert res.status_code == 422
+        assert "unsupported file type" in res.json()["detail"].lower()
+
+    async def test_upload_to_nonexistent_workspace_returns_404(
+        self, async_client: AsyncClient
+    ) -> None:
+        random_id = str(uuid.uuid4())
+        files = {"file": ("doc.txt", b"Hello text", "text/plain")}
+        res = await async_client.post(
+            f"/workspaces/{random_id}/documents/upload", files=files
+        )
+        assert res.status_code == 404
+
+    async def test_upload_empty_document_rejected(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Empty WS"})
+        workspace_id = ws_res.json()["id"]
+
+        files = {"file": ("empty.txt", b"", "text/plain")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        assert res.status_code == 422
+
+
+class TestDocumentRetrievalAndChunks:
+    """Tests for document listing, details, and chunks endpoints."""
+
+    async def test_list_and_get_document_details(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "List WS"})
+        workspace_id = ws_res.json()["id"]
+
+        # Upload two documents
+        files1 = {"file": ("doc1.txt", b"Content of first document.", "text/plain")}
+        files2 = {"file": ("doc2.txt", b"Content of second document.", "text/plain")}
+        await async_client.post(f"/workspaces/{workspace_id}/documents/upload", files=files1)
+        up_res2 = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files2
+        )
+        doc2_id = up_res2.json()["id"]
+
+        # List documents
+        list_res = await async_client.get(f"/workspaces/{workspace_id}/documents")
+        assert list_res.status_code == 200
+        data = list_res.json()
+        assert data["total"] == 2
+        assert len(data["items"]) == 2
+
+        # Get specific document details
+        detail_res = await async_client.get(
+            f"/workspaces/{workspace_id}/documents/{doc2_id}"
+        )
+        assert detail_res.status_code == 200
+        detail_data = detail_res.json()
+        assert detail_data["id"] == doc2_id
+        assert detail_data["chunk_count"] >= 1
+
+    async def test_get_document_chunks(self, async_client: AsyncClient) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Chunks WS"})
+        workspace_id = ws_res.json()["id"]
+
+        text_content = (
+            "Section 1: Foundations of scalable distributed storage.\n\n"
+            "Section 2: High throughput stream processing pipelines.\n\n"
+            "Section 3: Low latency indexing and vector search."
+        ).encode("utf-8")
+        files = {"file": ("data.txt", text_content, "text/plain")}
+        up_res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        doc_id = up_res.json()["id"]
+
+        chunks_res = await async_client.get(
+            f"/workspaces/{workspace_id}/documents/{doc_id}/chunks"
+        )
+        assert chunks_res.status_code == 200
+        chunks_data = chunks_res.json()
+        assert chunks_data["total"] >= 1
+        assert len(chunks_data["items"]) >= 1
+        first_chunk = chunks_data["items"][0]
+        assert first_chunk["document_id"] == doc_id
+        assert first_chunk["chunk_index"] == 0
+        assert first_chunk["char_count"] > 0
+        assert first_chunk["token_count"] > 0
+
+    async def test_get_nonexistent_document_returns_404(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Lookup WS"})
+        workspace_id = ws_res.json()["id"]
+        random_doc_id = str(uuid.uuid4())
+
+        res = await async_client.get(
+            f"/workspaces/{workspace_id}/documents/{random_doc_id}"
+        )
+        assert res.status_code == 404
+
+
+class TestDocumentCascadeDeletion:
+    """Tests for document deletion and workspace cascade deletion."""
+
+    async def test_delete_document_cascades_to_chunks(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Delete WS"})
+        workspace_id = ws_res.json()["id"]
+
+        files = {"file": ("delete_me.txt", b"Document content to delete", "text/plain")}
+        up_res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        doc_id_str = up_res.json()["id"]
+        doc_id = uuid.UUID(doc_id_str)
+
+        # Confirm chunks exist in DB
+        db_session.expire_all()
+        chunks_count_before = (
+            await db_session.execute(
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == doc_id
+                )
+            )
+        ).scalar_one()
+        assert chunks_count_before >= 1
+
+        # Delete document via API
+        del_res = await async_client.delete(
+            f"/workspaces/{workspace_id}/documents/{doc_id_str}"
+        )
+        assert del_res.status_code == 204
+
+        # Verify document and chunks are deleted
+        db_session.expire_all()
+        doc_db = await db_session.get(Document, doc_id)
+        assert doc_db is None
+
+        chunks_count_after = (
+            await db_session.execute(
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == doc_id
+                )
+            )
+        ).scalar_one()
+        assert chunks_count_after == 0
+
+    async def test_delete_workspace_cascades_to_documents_and_chunks(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Parent WS"})
+        workspace_id_str = ws_res.json()["id"]
+        workspace_id = uuid.UUID(workspace_id_str)
+
+        files = {"file": ("doc.txt", b"Will be deleted with workspace", "text/plain")}
+        up_res = await async_client.post(
+            f"/workspaces/{workspace_id_str}/documents/upload", files=files
+        )
+        doc_id = uuid.UUID(up_res.json()["id"])
+
+        # Delete workspace
+        del_res = await async_client.delete(f"/workspaces/{workspace_id_str}")
+        assert del_res.status_code == 204
+
+        # Verify both document and chunks are removed from DB
+        db_session.expire_all()
+        doc_db = await db_session.get(Document, doc_id)
+        assert doc_db is None
+
+        chunks_count = (
+            await db_session.execute(
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == doc_id
+                )
+            )
+        ).scalar_one()
+        assert chunks_count == 0

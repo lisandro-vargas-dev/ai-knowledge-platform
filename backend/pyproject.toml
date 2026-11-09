@@ -1,6 +1,6 @@
 [project]
 name = "ai-knowledge-platform-backend"
-version = "0.2.0"
+version = "0.5.0"
 description = "Backend API for the AI Knowledge Platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,8 @@ dependencies = [
     "asyncpg>=0.29.0",
     "aiosqlite>=0.20.0",
     "greenlet",
+    "pypdf>=4.0.0",
+    "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]
