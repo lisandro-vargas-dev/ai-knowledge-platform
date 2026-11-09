@@ -25,6 +25,7 @@ from app.exceptions import (
     LLMTimeoutError,
 )
 from app.llm_client import OpenAIClient
+from app.routers import workspaces_router
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -72,7 +73,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="AI Knowledge Platform Backend",
-    version="0.2.0",
+    version="0.4.0",
     description="Backend API for the AI Knowledge Platform",
     lifespan=lifespan,
 )
@@ -85,6 +86,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
+app.include_router(workspaces_router)
 
 
 # ---------------------------------------------------------------------------

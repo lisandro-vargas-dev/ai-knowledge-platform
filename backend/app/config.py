@@ -24,6 +24,12 @@ class Settings(BaseSettings):
         description="Allowed origins for CORS requests.",
     )
 
+    # --- Database ---
+    database_url: str = Field(
+        default="postgresql+asyncpg://postgres:postgres@localhost:5432/ai_knowledge_platform",
+        description="Async database connection URL.",
+    )
+
     # --- LLM provider ---
     openai_api_key: str = Field(
         default="",

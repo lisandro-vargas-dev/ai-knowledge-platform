@@ -1,13 +1,14 @@
 # AI Knowledge Platform
 
-AI-powered knowledge platform with a FastAPI backend and a React + TypeScript frontend (Milestone 3 — Frontend Integration).
+AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, and PostgreSQL relational persistence (Milestone 4 — PostgreSQL Relational Persistence).
 
 ## Project Overview & Current Scope
 
 - **Milestone 1 (Completed):** FastAPI backend baseline with health check and environment configuration.
 - **Milestone 2 (Completed):** OpenAI-compatible LLM service supporting local Ollama and OpenRouter/OpenAI.
 - **Milestone 3 (Completed):** React 19 + TypeScript + Vite frontend with Tailwind CSS v4, direct LLM conversational interface, backend health check indicator, session token telemetry, and settings controls.
-- *Note:* Document uploads, PostgreSQL persistence, and RAG citations are planned for subsequent milestones (4–7).
+- **Milestone 4 (Completed):** PostgreSQL relational persistence layer with async SQLAlchemy 2.0, Alembic database migrations, Workspace and Document domain models, cascade deletion, REST API endpoints for workspaces, and zero-cost in-memory SQLite fixtures for automated testing.
+- *Note:* Document text extraction, chunking, and vector embeddings are planned for subsequent milestones (5–6).
 
 ---
 
@@ -16,14 +17,32 @@ AI-powered knowledge platform with a FastAPI backend and a React + TypeScript fr
 ```text
 ai-knowledge-platform/
 ├── backend/
+│   ├── alembic/                   # Alembic async migration environment and versions
+│   │   ├── versions/              # Migration scripts (e.g. 0001_initial_schema.py)
+│   │   └── env.py                 # Async migration runner wired to application Settings
 │   ├── app/
+│   │   ├── db/                    # Database engine, sessionmaker, and Base
+│   │   │   ├── base.py            # SQLAlchemy DeclarativeBase
+│   │   │   └── session.py         # Async engine & get_db_session FastAPI dependency
+│   │   ├── models/                # SQLAlchemy 2.0 domain models
+│   │   │   ├── document.py        # Document model with foreign key & cascade
+│   │   │   └── workspace.py       # Workspace model with documents relationship
+│   │   ├── routers/               # REST API routers
+│   │   │   └── workspaces.py      # CRUD endpoints for workspaces (/workspaces)
+│   │   ├── schemas/               # Typed Pydantic request/response schemas
+│   │   │   ├── chat.py            # Chat schemas & usage telemetry
+│   │   │   ├── document.py        # Document schemas
+│   │   │   └── workspace.py       # Workspace CRUD schemas
 │   │   ├── chat_service.py        # LLM orchestration service
-│   │   ├── config.py              # Settings via pydantic-settings & CORS config
+│   │   ├── config.py              # Settings via pydantic-settings & DB configuration
 │   │   ├── exceptions.py          # Custom domain LLM exception hierarchy
 │   │   ├── llm_client.py          # Decoupled OpenAI client wrapper
-│   │   ├── main.py                # FastAPI app, lifespan, CORS middleware, endpoints
-│   │   └── schemas.py             # Pydantic request/response schemas
-│   ├── tests/                     # 45 unit tests (pytest + unittest.mock)
+│   │   └── main.py                # FastAPI app, lifespan, CORS, and routers
+│   ├── tests/                     # Automated pytest suite (unit & integration)
+│   │   ├── conftest.py            # Isolated async SQLite in-memory fixtures
+│   │   ├── test_workspaces.py     # Workspace CRUD & cascade persistence tests
+│   │   └── ...                    # Chat, health, and LLM client tests
+│   ├── alembic.ini                # Alembic CLI configuration
 │   ├── .env.example
 │   ├── pyproject.toml
 │   └── requirements.txt
@@ -93,10 +112,29 @@ Copy-Item backend\.env.example backend\.env
 ```
 
 Key environment variables in `backend/.env`:
+- `DATABASE_URL`: PostgreSQL async connection string (default: `postgresql+asyncpg://postgres:postgres@localhost:5432/ai_knowledge_platform`).
 - `OPENAI_API_KEY`: API key for upstream LLM provider.
 - `OPENAI_MODEL`: Default model (e.g. `gpt-4o-mini`).
 - `OPENAI_BASE_URL`: Base URL (default: `https://api.openai.com/v1`, or local Ollama `http://localhost:11434/v1`).
 - `CORS_ORIGINS`: Allowed origins (default: `["http://localhost:5173", "http://127.0.0.1:5173"]`).
+
+### Database Migrations (Alembic)
+
+To apply database schema migrations against PostgreSQL:
+
+```powershell
+Set-Location backend
+..\backend\.venv\Scripts\python.exe -m alembic upgrade head
+Set-Location ..
+```
+
+To create a new migration after updating models:
+
+```powershell
+Set-Location backend
+..\backend\.venv\Scripts\python.exe -m alembic revision --autogenerate -m "description_of_change"
+Set-Location ..
+```
 
 ### Running Backend Tests
 
