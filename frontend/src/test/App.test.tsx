@@ -1,0 +1,283 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import App from '../App';
+import * as apiClient from '../api/client';
+import { ApiError } from '../api/client';
+
+vi.mock('../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/client')>();
+  return {
+    ...actual,
+    checkHealth: vi.fn(),
+    createChatCompletion: vi.fn(),
+  };
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 1: Health check
+  // -------------------------------------------------------------------------
+  it('checks /health on mount and displays "Backend Online" when healthy, and "Backend Offline" when it fails', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValueOnce({ status: 'ok' });
+
+    render(<App />);
+
+    // Initial check should succeed
+    await waitFor(() => {
+      expect(screen.getByText('Backend Online')).toBeInTheDocument();
+    });
+    expect(apiClient.checkHealth).toHaveBeenCalledTimes(1);
+
+    // Fail health check
+    vi.mocked(apiClient.checkHealth).mockRejectedValueOnce(
+      new ApiError(0, 'Failed to connect', 'Network down', true),
+    );
+
+    const refreshButton = screen.getByRole('button', { name: /refresh backend status/i });
+    await userEvent.click(refreshButton);
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend Offline')).toBeInTheDocument();
+    });
+    expect(apiClient.checkHealth).toHaveBeenCalledTimes(2);
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 2: Send message, loading, assistant response, and token telemetry
+  // -------------------------------------------------------------------------
+  it('sends a user message, displays loading state, renders assistant response and token telemetry', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+
+    let resolveCompletion: (value: any) => void = () => {};
+    const completionPromise = new Promise((resolve) => {
+      resolveCompletion = resolve;
+    });
+    vi.mocked(apiClient.createChatCompletion).mockReturnValueOnce(completionPromise as any);
+
+    render(<App />);
+
+    // Verify empty state is rendered
+    expect(screen.getByTestId('empty-state')).toBeInTheDocument();
+
+    const input = screen.getByLabelText(/chat input/i);
+    const sendButton = screen.getByRole('button', { name: /send message/i });
+
+    await userEvent.type(input, 'What is the capital of France?');
+    await userEvent.click(sendButton);
+
+    // User message should immediately appear
+    expect(screen.getByText('What is the capital of France?')).toBeInTheDocument();
+
+    // Loading indicator should appear
+    expect(screen.getByTestId('loading-indicator')).toBeInTheDocument();
+    expect(screen.getByText('Generating response...')).toBeInTheDocument();
+
+    // Resolve the completion
+    resolveCompletion({
+      message: 'The capital of France is Paris.',
+      model: 'gpt-4o-mini',
+      usage: {
+        prompt_tokens: 14,
+        completion_tokens: 7,
+        total_tokens: 21,
+      },
+    });
+
+    // Assistant response should appear and loading indicator should disappear
+    await waitFor(() => {
+      expect(screen.getByText('The capital of France is Paris.')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('loading-indicator')).not.toBeInTheDocument();
+
+    // Verify telemetry display
+    expect(screen.getByTestId('assistant-telemetry')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Prompt: 14 · Completion: 7 · Total: 21 tokens/),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Tokens: 21')).toBeInTheDocument();
+    expect(screen.getByText('Model: gpt-4o-mini')).toBeInTheDocument();
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 3: Multi-turn conversation and settings overrides
+  // -------------------------------------------------------------------------
+  it('sends multi-turn conversation history and includes system prompt and settings overrides in payload', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.createChatCompletion)
+      .mockResolvedValueOnce({
+        message: 'Ahoy matey! I be ready to assist.',
+        model: 'claude-3-haiku',
+        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+      })
+      .mockResolvedValueOnce({
+        message: 'The treasure is buried on the island!',
+        model: 'claude-3-haiku',
+        usage: { prompt_tokens: 35, completion_tokens: 10, total_tokens: 45 },
+      });
+
+    render(<App />);
+
+    // Open settings panel
+    const settingsToggle = screen.getByRole('button', { name: /settings/i });
+    await userEvent.click(settingsToggle);
+
+    expect(screen.getByTestId('settings-panel')).toBeInTheDocument();
+
+    // Change settings
+    const systemPromptInput = screen.getByLabelText(/system prompt/i);
+    await userEvent.clear(systemPromptInput);
+    await userEvent.type(systemPromptInput, 'You are a pirate.');
+
+    const modelInput = screen.getByLabelText(/model override/i);
+    await userEvent.type(modelInput, 'claude-3-haiku');
+
+    // First user message
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'Ahoy!{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('Ahoy matey! I be ready to assist.')).toBeInTheDocument();
+    });
+
+    // Verify first request payload
+    expect(apiClient.createChatCompletion).toHaveBeenNthCalledWith(1, {
+      messages: [
+        { role: 'system', content: 'You are a pirate.' },
+        { role: 'user', content: 'Ahoy!' },
+      ],
+      model: 'claude-3-haiku',
+      temperature: 0.7,
+      max_tokens: 1024,
+    });
+
+    // Second turn
+    await userEvent.type(input, 'Where is the treasure?{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('The treasure is buried on the island!')).toBeInTheDocument();
+    });
+
+    // Verify second request payload includes the whole history
+    expect(apiClient.createChatCompletion).toHaveBeenNthCalledWith(2, {
+      messages: [
+        { role: 'system', content: 'You are a pirate.' },
+        { role: 'user', content: 'Ahoy!' },
+        { role: 'assistant', content: 'Ahoy matey! I be ready to assist.' },
+        { role: 'user', content: 'Where is the treasure?' },
+      ],
+      model: 'claude-3-haiku',
+      temperature: 0.7,
+      max_tokens: 1024,
+    });
+
+    // Session tokens should be sum: 30 + 45 = 75
+    expect(screen.getByText('Tokens: 75')).toBeInTheDocument();
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 4: Specific error banners (401, 429, 503, 504) and Retry
+  // -------------------------------------------------------------------------
+  it('displays specific error banners for backend errors and successfully retries without duplicating user message', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+
+    // Step 4a: 401 Auth Error (non-retryable)
+    vi.mocked(apiClient.createChatCompletion).mockRejectedValueOnce(
+      new ApiError(401, 'Authentication failed', 'Invalid API key provided', false),
+    );
+
+    render(<App />);
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'Hello AI{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('error-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByText('HTTP 401')).toBeInTheDocument();
+    expect(screen.getByText('Authentication failed')).toBeInTheDocument();
+    expect(screen.getByText('Invalid API key provided')).toBeInTheDocument();
+    // Non-retryable error should not show retry button
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+
+    // Dismiss error
+    await userEvent.click(screen.getByRole('button', { name: /dismiss error/i }));
+    expect(screen.queryByTestId('error-banner')).not.toBeInTheDocument();
+
+    // Step 4b: 429 Rate Limit Error (retryable)
+    vi.mocked(apiClient.createChatCompletion)
+      .mockRejectedValueOnce(
+        new ApiError(429, 'Rate limit exceeded', 'Too many requests, retry after 5s', true),
+      )
+      .mockResolvedValueOnce({
+        message: 'Recovered after retry!',
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      });
+
+    // Send another turn
+    await userEvent.type(input, 'Try again please{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('error-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByText('HTTP 429')).toBeInTheDocument();
+    expect(screen.getByText('Rate limit exceeded')).toBeInTheDocument();
+    expect(screen.getByText('Too many requests, retry after 5s')).toBeInTheDocument();
+
+    // Retry button should be present
+    const retryButton = screen.getByRole('button', { name: /retry/i });
+    expect(retryButton).toBeInTheDocument();
+
+    // Click retry
+    await userEvent.click(retryButton);
+
+    // Verify recovery
+    await waitFor(() => {
+      expect(screen.getByText('Recovered after retry!')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('error-banner')).not.toBeInTheDocument();
+
+    // Ensure 'Try again please' was NOT duplicated
+    const userMessages = screen.getAllByText('Try again please');
+    expect(userMessages).toHaveLength(1);
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 5: Clear conversation history
+  // -------------------------------------------------------------------------
+  it('clears conversation history when clicking "Clear"', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.createChatCompletion).mockResolvedValueOnce({
+      message: 'Sure, I can help!',
+      model: 'gpt-4o-mini',
+      usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+    });
+
+    render(<App />);
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'Please help me{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('Sure, I can help!')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Tokens: 10')).toBeInTheDocument();
+
+    // Clear conversation
+    const clearButton = screen.getByRole('button', { name: /clear/i });
+    await userEvent.click(clearButton);
+
+    // Back to empty state
+    await waitFor(() => {
+      expect(screen.getByTestId('empty-state')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Please help me')).not.toBeInTheDocument();
+    expect(screen.queryByText('Sure, I can help!')).not.toBeInTheDocument();
+    expect(screen.getByText('Tokens: 0')).toBeInTheDocument();
+  });
+});

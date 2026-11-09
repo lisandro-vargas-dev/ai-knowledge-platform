@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     # --- General ---
     app_name: str = "AI Knowledge Platform Backend"
     debug: bool = False
+    cors_origins: list[str] = Field(
+        default=["http://localhost:5173", "http://127.0.0.1:5173"],
+        description="Allowed origins for CORS requests.",
+    )
 
     # --- LLM provider ---
     openai_api_key: str = Field(

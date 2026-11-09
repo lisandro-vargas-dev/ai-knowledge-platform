@@ -1,0 +1,141 @@
+import React from 'react';
+import {
+  Coins,
+  Cpu,
+  RefreshCw,
+  RotateCcw,
+  Settings as SettingsIcon,
+} from 'lucide-react';
+
+interface HeaderProps {
+  healthStatus: 'online' | 'offline' | 'checking';
+  onRefreshHealth: () => void;
+  activeModel: string | null;
+  totalTokensUsed: number;
+  isSettingsOpen: boolean;
+  onToggleSettings: () => void;
+  onClearChat: () => void;
+  hasMessages: boolean;
+}
+
+export const Header: React.FC<HeaderProps> = ({
+  healthStatus,
+  onRefreshHealth,
+  activeModel,
+  totalTokensUsed,
+  isSettingsOpen,
+  onToggleSettings,
+  onClearChat,
+  hasMessages,
+}) => {
+  return (
+    <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-4 py-3 sticky top-0 z-20">
+      <div className="max-w-6xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-3">
+        {/* Title and Scope Info */}
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold shadow-md shadow-indigo-500/20">
+            AI
+          </div>
+          <div>
+            <h1 className="text-base font-semibold text-white tracking-tight">
+              AI Knowledge Platform
+            </h1>
+            <p className="text-xs text-slate-400">
+              Milestone 3 — LLM Chat Interface
+            </p>
+          </div>
+        </div>
+
+        {/* Status badges & Actions */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {/* Health indicator */}
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-medium transition-colors ${
+              healthStatus === 'online'
+                ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800/80'
+                : healthStatus === 'offline'
+                  ? 'bg-rose-950/60 text-rose-400 border border-rose-800/80'
+                  : 'bg-slate-800 text-slate-400 border border-slate-700'
+            }`}
+            data-testid="health-badge"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                healthStatus === 'online'
+                  ? 'bg-emerald-400 animate-pulse'
+                  : healthStatus === 'offline'
+                    ? 'bg-rose-400'
+                    : 'bg-slate-500'
+              }`}
+            />
+            <span>
+              {healthStatus === 'online'
+                ? 'Backend Online'
+                : healthStatus === 'offline'
+                  ? 'Backend Offline'
+                  : 'Checking Backend...'}
+            </span>
+            <button
+              type="button"
+              onClick={onRefreshHealth}
+              title="Refresh backend status"
+              aria-label="Refresh backend status"
+              className="ml-1 text-slate-400 hover:text-white transition-colors"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${healthStatus === 'checking' ? 'animate-spin' : ''}`}
+              />
+            </button>
+          </div>
+
+          {/* Active Model */}
+          <div
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700"
+            title="Active Model"
+          >
+            <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+            <span>
+              Model: {activeModel ? activeModel : 'Default (.env)'}
+            </span>
+          </div>
+
+          {/* Session Tokens */}
+          <div
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700"
+            title="Session Token Usage"
+          >
+            <Coins className="w-3.5 h-3.5 text-amber-400" />
+            <span>Tokens: {totalTokensUsed.toLocaleString()}</span>
+          </div>
+
+          {/* Clear Chat Button */}
+          <button
+            type="button"
+            onClick={onClearChat}
+            disabled={!hasMessages}
+            title="Clear Conversation"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Clear</span>
+          </button>
+
+          {/* Settings Toggle */}
+          <button
+            type="button"
+            onClick={onToggleSettings}
+            title="Toggle Settings"
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border transition-colors ${
+              isSettingsOpen
+                ? 'bg-indigo-600 text-white border-indigo-500'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700'
+            }`}
+          >
+            <SettingsIcon className="w-3.5 h-3.5" />
+            <span>Settings</span>
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+};
