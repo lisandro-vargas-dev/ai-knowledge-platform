@@ -17,6 +17,11 @@ from app.schemas.document import (
     DocumentListResponse,
     DocumentResponse,
 )
+from app.schemas.search import (
+    VectorSearchRequest,
+    VectorSearchResponse,
+    VectorSearchResultItem,
+)
 from app.schemas.workspace import (
     WorkspaceCreate,
     WorkspaceListResponse,
@@ -36,6 +41,9 @@ __all__ = [
     "DocumentResponse",
     "ErrorResponse",
     "UsageInfo",
+    "VectorSearchRequest",
+    "VectorSearchResponse",
+    "VectorSearchResultItem",
     "WorkspaceCreate",
     "WorkspaceListResponse",
     "WorkspaceResponse",

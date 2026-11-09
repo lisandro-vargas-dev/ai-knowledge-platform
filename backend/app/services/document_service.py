@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import List, Optional, Tuple
 
@@ -12,12 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
+from app.services.embedding_service import EmbeddingService
 from app.services.text_chunker import TextChunker
 from app.services.text_extractor import (
     EmptyDocumentError,
     TextExtractor,
     UnsupportedFileTypeError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentService:
@@ -27,9 +31,11 @@ class DocumentService:
         self,
         extractor: Optional[TextExtractor] = None,
         chunker: Optional[TextChunker] = None,
+        embedding_service: Optional[EmbeddingService] = None,
     ) -> None:
         self.extractor = extractor or TextExtractor()
         self.chunker = chunker or TextChunker()
+        self.embedding_service = embedding_service or EmbeddingService()
 
     async def ingest_document(
         self,
@@ -73,6 +79,21 @@ class DocumentService:
                 document.status = "failed"
                 document.error_message = "Document contains no extractable text."
             else:
+                chunk_texts = [item.content for item in chunks]
+                try:
+                    embeddings = self.embedding_service.generate_embeddings(chunk_texts)
+                except Exception as exc:
+                    logger.error(
+                        "Embedding generation failed for document '%s': %s",
+                        filename,
+                        exc,
+                    )
+                    document.status = "failed"
+                    document.error_message = f"Failed to generate embeddings: {exc}"
+                    await session.flush()
+                    await session.refresh(document)
+                    return document
+
                 chunk_models = [
                     DocumentChunk(
                         document_id=document.id,
@@ -81,8 +102,9 @@ class DocumentService:
                         char_count=item.char_count,
                         token_count=item.token_count,
                         metadata_json=item.metadata,
+                        embedding=embeddings[i] if i < len(embeddings) else None,
                     )
-                    for item in chunks
+                    for i, item in enumerate(chunks)
                 ]
                 session.add_all(chunk_models)
                 document.status = "indexed"

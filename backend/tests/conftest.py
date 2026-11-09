@@ -41,6 +41,41 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Automatically mock embedding generation for integration tests not targeting EmbeddingService directly."""
+    if "test_embedding_service" in request.node.nodeid:
+        return
+
+    from app.services.embedding_service import EmbeddingService
+    import hashlib
+    import re
+    import numpy as np
+
+    def mock_generate_embeddings(self: EmbeddingService, texts: list[str], *, model: str | None = None) -> list[list[float]]:
+        dim = self._settings.embedding_dimensions
+        results: list[list[float]] = []
+        for text in texts:
+            words = re.findall(r"\w+", text.lower())
+            arr = np.zeros(dim, dtype=float)
+            for word in words:
+                h = int(hashlib.md5(word.encode("utf-8")).hexdigest(), 16)
+                arr[h % dim] += 1.0
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                arr = arr / norm
+            else:
+                arr[0] = 1.0
+            results.append(arr.tolist())
+        return results
+
+    def mock_generate_embedding(self: EmbeddingService, text: str, *, model: str | None = None) -> list[float]:
+        return mock_generate_embeddings(self, [text], model=model)[0]
+
+    monkeypatch.setattr(EmbeddingService, "generate_embeddings", mock_generate_embeddings)
+    monkeypatch.setattr(EmbeddingService, "generate_embedding", mock_generate_embedding)
+
+
 @pytest.fixture
 async def db_engine() -> AsyncGenerator[AsyncEngine, None]:
     """Create an isolated in-memory SQLite engine for testing."""

@@ -68,6 +68,17 @@ class Settings(BaseSettings):
         description="Default sampling temperature.",
     )
 
+    # --- Embeddings ---
+    embedding_model: str = Field(
+        default="text-embedding-3-small",
+        description="Default model identifier for embeddings.",
+    )
+    embedding_dimensions: int = Field(
+        default=1536,
+        ge=1,
+        description="Dimensionality of generated vector embeddings.",
+    )
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",

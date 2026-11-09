@@ -1,6 +1,6 @@
 # AI Knowledge Platform
 
-AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, PostgreSQL relational persistence, and document ingestion with chunking (Milestone 5 — Document Ingestion & Chunking).
+AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, PostgreSQL relational persistence with `pgvector` vector similarity search, and document ingestion with chunking (Milestone 6 — Embeddings & Vector Search).
 
 ## Project Overview & Current Scope
 
@@ -9,7 +9,8 @@ AI-powered knowledge platform with a FastAPI backend, React + TypeScript fronten
 - **Milestone 3 (Completed):** React 19 + TypeScript + Vite frontend with Tailwind CSS v4, direct LLM conversational interface, backend health check indicator, session token telemetry, and settings controls.
 - **Milestone 4 (Completed):** PostgreSQL relational persistence layer with async SQLAlchemy 2.0, Alembic database migrations, Workspace and Document domain models, cascade deletion, REST API endpoints for workspaces, and zero-cost in-memory SQLite fixtures for automated testing.
 - **Milestone 5 (Completed):** Document ingestion and recursive chunking pipeline. Supports plain text (`.txt`), Markdown (`.md`), and PDF (`.pdf`) formats. Extracts text and page metadata using `pypdf`, chunks content with configurable size (`500`) and overlap (`50`), stores `DocumentChunk` records with character and token counts, and exposes REST endpoints for document upload, retrieval, chunk inspection, and cascade deletion.
-- *Note:* Vector embeddings generation and pgvector similarity search are planned for Milestone 6.
+- **Milestone 6 (Completed):** Vector embeddings and similarity search with `pgvector`. Automatically generates vector embeddings for document chunks during ingestion using `EmbeddingService` (batched OpenAI-compatible client). Persists vector data in PostgreSQL via `pgvector` with HNSW cosine distance indexing (`0003_add_vector_embeddings.py`) and a dialect-aware fallback for SQLite test environments. Provides scoped vector similarity search (`POST /workspaces/{id}/search`) with `top_k`, cosine score thresholding, and strict workspace isolation.
+- *Note:* RAG answer synthesis and source citation generation are planned for Milestone 7.
 
 ---
 
@@ -19,7 +20,7 @@ AI-powered knowledge platform with a FastAPI backend, React + TypeScript fronten
 ai-knowledge-platform/
 ├── backend/
 │   ├── alembic/                   # Alembic async migration environment and versions
-│   │   ├── versions/              # Migration scripts (0001_initial_schema, 0002_document_chunks)
+│   │   ├── versions/              # Migration scripts (0001_initial_schema, 0002_document_chunks, 0003_add_vector_embeddings)
 │   │   └── env.py                 # Async migration runner wired to application Settings
 │   ├── app/
 │   │   ├── db/                    # Database engine, sessionmaker, and Base
@@ -27,31 +28,37 @@ ai-knowledge-platform/
 │   │   │   └── session.py         # Async engine & get_db_session FastAPI dependency
 │   │   ├── models/                # SQLAlchemy 2.0 domain models
 │   │   │   ├── document.py        # Document model with foreign key & cascade
-│   │   │   ├── document_chunk.py  # DocumentChunk model with metrics and metadata
+│   │   │   ├── document_chunk.py  # DocumentChunk model with pgvector VectorType & metrics
 │   │   │   └── workspace.py       # Workspace model with documents relationship
 │   │   ├── routers/               # REST API routers
 │   │   │   ├── documents.py       # Document upload, listing, chunks, and deletion
+│   │   │   ├── search.py          # Vector similarity search (/workspaces/{id}/search)
 │   │   │   └── workspaces.py      # CRUD endpoints for workspaces (/workspaces)
 │   │   ├── schemas/               # Typed Pydantic request/response schemas
 │   │   │   ├── chat.py            # Chat schemas & usage telemetry
 │   │   │   ├── document.py        # Document & DocumentChunk schemas
+│   │   │   ├── search.py          # Vector search request and response schemas
 │   │   │   └── workspace.py       # Workspace CRUD schemas
-│   │   ├── services/              # Ingestion, extraction, and chunking service layer
-│   │   │   ├── document_service.py # Ingestion orchestration & document lifecycle
+│   │   ├── services/              # Ingestion, embeddings, and search service layer
+│   │   │   ├── document_service.py # Ingestion orchestration with embedding generation
+│   │   │   ├── embedding_service.py # Batched vector embeddings generation
 │   │   │   ├── text_chunker.py    # Recursive character text chunker with overlap
-│   │   │   └── text_extractor.py  # Extractor for TXT, Markdown, and PDF
+│   │   │   ├── text_extractor.py  # Extractor for TXT, Markdown, and PDF
+│   │   │   └── vector_search_service.py # Workspace-scoped cosine similarity search
 │   │   ├── chat_service.py        # LLM orchestration service
-│   │   ├── config.py              # Settings via pydantic-settings & DB configuration
+│   │   ├── config.py              # Settings via pydantic-settings & DB/vector config
 │   │   ├── exceptions.py          # Custom domain LLM exception hierarchy
 │   │   ├── llm_client.py          # Decoupled OpenAI client wrapper
-│   │   └── main.py                # FastAPI app, lifespan, CORS, and routers
-│   ├── tests/                     # 79 automated pytest tests (100% passing)
-│   │   ├── conftest.py            # Isolated async SQLite in-memory fixtures
+│   │   └── main.py                # FastAPI app (v0.6.0), lifespan, CORS, and routers
+│   ├── tests/                     # 95 automated pytest tests (100% passing)
+│   │   ├── conftest.py            # Isolated async SQLite fixtures & mock embeddings
 │   │   ├── test_documents_api.py  # Document upload, chunking, and cascade tests
+│   │   ├── test_embedding_service.py # Unit tests for EmbeddingService & error cases
+│   │   ├── test_vector_search.py  # Vector search scoring, threshold & isolation tests
 │   │   ├── test_text_chunker.py   # Unit tests for text chunker and overlap
 │   │   ├── test_text_extractor.py # Unit tests for TXT, MD, and PDF extraction
 │   │   ├── test_workspaces.py     # Workspace CRUD & cascade persistence tests
-│   │   └── ...                    # Chat, health, and LLM client tests
+│   │   └── ...                    # Chat, health, schemas, and LLM client tests
 │   ├── alembic.ini                # Alembic CLI configuration
 │   ├── .env.example
 │   ├── pyproject.toml
@@ -126,6 +133,8 @@ Key environment variables in `backend/.env`:
 - `OPENAI_API_KEY`: API key for upstream LLM provider.
 - `OPENAI_MODEL`: Default model (e.g. `gpt-4o-mini`).
 - `OPENAI_BASE_URL`: Base URL (default: `https://api.openai.com/v1`, or local Ollama `http://localhost:11434/v1`).
+- `EMBEDDING_MODEL`: Model identifier for text embeddings (default: `text-embedding-3-small`).
+- `EMBEDDING_DIMENSIONS`: Vector dimensions produced by the model (default: `1536`).
 - `CORS_ORIGINS`: Allowed origins (default: `["http://localhost:5173", "http://127.0.0.1:5173"]`).
 
 ### Database Migrations (Alembic)
@@ -192,6 +201,41 @@ Milestone 5 adds multipart document upload, text extraction, chunking, and query
 - **Delete Document & Associated Chunks:**
   ```powershell
   curl.exe -X DELETE http://127.0.0.1:8000/workspaces/<workspace_id>/documents/<document_id>
+  ```
+
+### Vector Similarity Search API (pgvector)
+
+Milestone 6 adds workspace-scoped semantic vector search using cosine similarity:
+
+- **Endpoint:** `POST /workspaces/{workspace_id}/search`
+- **Request Body:**
+  ```json
+  {
+    "query": "vector indexing and cosine similarity",
+    "top_k": 5,
+    "score_threshold": 0.0
+  }
+  ```
+- **PowerShell Example (Invoke-RestMethod):**
+  ```powershell
+  $body = @{
+      query = "vector indexing and cosine similarity"
+      top_k = 5
+      score_threshold = 0.2
+  } | ConvertTo-Json
+
+  $response = Invoke-RestMethod -Uri "http://127.0.0.1:8000/workspaces/<workspace_id>/search" `
+      -Method Post `
+      -ContentType "application/json" `
+      -Body $body
+
+  $response.results | Format-Table document_name, similarity_score, chunk_index, content
+  ```
+- **cURL Example:**
+  ```powershell
+  curl.exe -X POST "http://127.0.0.1:8000/workspaces/<workspace_id>/search" `
+    -H "Content-Type: application/json" `
+    -d "{\"query\": \"neural networks\", \"top_k\": 3, \"score_threshold\": 0.1}"
   ```
 
 ---

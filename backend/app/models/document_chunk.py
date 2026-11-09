@@ -8,11 +8,51 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from sqlalchemy import DateTime, ForeignKey, Integer, JSON, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
+from pgvector.sqlalchemy import Vector
 
 from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.document import Document
+
+
+class VectorType(TypeDecorator):
+    """Dialect-aware vector column type.
+
+    Uses pgvector.sqlalchemy.Vector for PostgreSQL and falls back to JSON
+    for SQLite / test environments.
+    """
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dim: int = 1536, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.dim = dim
+
+    def load_dialect_impl(self, dialect: Any) -> Any:
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(Vector(self.dim))
+        return dialect.type_descriptor(JSON())
+
+    @property
+    def comparator_factory(self) -> Any:
+        return Vector.comparator_factory
+
+    def process_bind_param(self, value: Any, dialect: Any) -> Any:
+        if value is None:
+            return None
+        if hasattr(value, "tolist"):
+            return value.tolist()
+        return value
+
+    def process_result_value(self, value: Any, dialect: Any) -> Any:
+        if value is None:
+            return None
+        if hasattr(value, "tolist"):
+            return value.tolist()
+        return value
 
 
 class DocumentChunk(Base):
@@ -49,6 +89,11 @@ class DocumentChunk(Base):
     )
     metadata_json: Mapped[Optional[dict[str, Any]]] = mapped_column(
         JSON,
+        nullable=True,
+        default=None,
+    )
+    embedding: Mapped[Optional[list[float]]] = mapped_column(
+        VectorType(1536),
         nullable=True,
         default=None,
     )
