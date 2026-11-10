@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import * as apiClient from '../api/client';
@@ -11,12 +11,20 @@ vi.mock('../api/client', async (importOriginal) => {
     ...actual,
     checkHealth: vi.fn(),
     createChatCompletion: vi.fn(),
+    listWorkspaces: vi.fn(),
+    streamRAGResponse: vi.fn(),
   };
 });
 
 describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -323,5 +331,136 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
     expect(maxTokensInput.value).toBe('');
     await userEvent.tab();
     expect(maxTokensInput.value).toBe('1024');
+  });
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integration', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-astronomy-1',
+          name: 'Astronomy Docs',
+          description: 'Mars facts',
+          created_at: '2026-11-10T00:00:00Z',
+          updated_at: '2026-11-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+  });
+
+  it('streams RAG tokens in real-time, renders source citations, and re-enables input on done', async () => {
+    let capturedOptions: any;
+    let resolveStream: () => void = () => {};
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _question, options) => {
+        capturedOptions = options;
+        await new Promise<void>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    );
+
+    render(<App />);
+
+    const selector = await screen.findByLabelText(/workspace selector/i);
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Astronomy Docs' })).toBeInTheDocument();
+    });
+    await userEvent.selectOptions(selector, 'ws-astronomy-1');
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'What is Olympus Mons?{enter}');
+
+    await waitFor(() => {
+      expect(apiClient.streamRAGResponse).toHaveBeenCalledTimes(1);
+    });
+    expect(input).toBeDisabled();
+    expect(screen.getByRole('button', { name: /stop generating/i })).toBeInTheDocument();
+
+    act(() => {
+      capturedOptions.onSources([
+        {
+          chunk_id: 'chunk-1',
+          document_id: 'doc-1',
+          document_name: 'mars_facts.txt',
+          chunk_index: 0,
+          content: 'Olympus Mons is the largest volcano on Mars.',
+          similarity_score: 0.93,
+        },
+      ]);
+    });
+
+    expect(screen.getByTestId('message-sources')).toBeInTheDocument();
+    expect(screen.getByText(/mars_facts\.txt/)).toBeInTheDocument();
+
+    act(() => {
+      capturedOptions.onToken('Olympus Mons ');
+    });
+    expect(screen.getByText('Olympus Mons')).toBeInTheDocument();
+
+    act(() => {
+      capturedOptions.onToken('is the largest volcano.');
+      capturedOptions.onDone({ finish_reason: 'stop' });
+      resolveStream();
+    });
+
+    await waitFor(() => {
+      expect(input).not.toBeDisabled();
+    });
+    expect(screen.getByText('Olympus Mons is the largest volcano.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /stop generating/i })).not.toBeInTheDocument();
+  });
+
+  it('aborts active SSE stream when clicking Stop generating and preserves partial text', async () => {
+    let capturedOptions: any;
+    let resolveStream: () => void = () => {};
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _question, options) => {
+        capturedOptions = options;
+        await new Promise<void>((resolve) => {
+          resolveStream = resolve;
+          options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Astronomy Docs' })).toBeInTheDocument();
+    });
+    await userEvent.selectOptions(screen.getByLabelText(/workspace selector/i), 'ws-astronomy-1');
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'Stream and stop{enter}');
+
+    await waitFor(() => {
+      expect(capturedOptions).toBeDefined();
+    });
+
+    act(() => {
+      capturedOptions.onToken('Partial streamed answer');
+    });
+    expect(screen.getByText('Partial streamed answer')).toBeInTheDocument();
+
+    const stopBtn = screen.getByRole('button', { name: /stop generating/i });
+    await userEvent.click(stopBtn);
+
+    expect(capturedOptions.signal.aborted).toBe(true);
+    act(() => {
+      resolveStream();
+    });
+
+    await waitFor(() => {
+      expect(input).not.toBeDisabled();
+    });
+    expect(screen.getByText('Partial streamed answer')).toBeInTheDocument();
+    expect(screen.queryByTestId('error-banner')).not.toBeInTheDocument();
   });
 });

@@ -7,15 +7,18 @@ and compiles verified source citations.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
-from typing import Optional
+from collections.abc import AsyncGenerator
+from typing import Any, Optional
 
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat_service import ChatService
 from app.config import Settings, get_settings
+from app.exceptions import LLMError
 from app.llm_client import OpenAIClient
 from app.models.workspace import Workspace
 from app.schemas.chat import ChatCompletionRequest, ChatMessage
@@ -23,6 +26,11 @@ from app.schemas.rag import RAGQueryRequest, RAGResponse, RAGSourceCitation
 from app.services.vector_search_service import SearchResult, VectorSearchService
 
 logger = logging.getLogger(__name__)
+
+
+def _format_sse_event(event: str, data: dict[str, Any]) -> str:
+    """Serialize a named Server-Sent Event frame."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 class RAGService:
@@ -97,20 +105,13 @@ class RAGService:
             ChatMessage(role="user", content=question),
         ]
 
-    async def answer_question(
+    async def prepare_rag_context(
         self,
         session: AsyncSession,
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
-    ) -> RAGResponse:
-        """Execute the end-to-end RAG pipeline for a workspace.
-
-        1. Validates that the workspace exists (raises 404 if missing).
-        2. Retrieves relevant chunks via VectorSearchService.
-        3. Constructs a grounded prompt.
-        4. Synthesizes an answer via ChatService.
-        5. Compiles verified citations and usage telemetry into a RAGResponse.
-        """
+    ) -> tuple[list[RAGSourceCitation], list[ChatMessage]]:
+        """Validate workspace, retrieve matching chunks, and build grounded messages."""
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -126,18 +127,7 @@ class RAGService:
             score_threshold=request.score_threshold,
         )
 
-        context_found = len(retrieved_chunks) > 0
-
         messages = self.build_grounded_prompt(request.question, retrieved_chunks)
-
-        chat_request = ChatCompletionRequest(
-            messages=messages,
-            model=request.model,
-            temperature=request.temperature,
-            max_tokens=request.max_tokens,
-        )
-        chat_response = await self.chat_service.complete(chat_request)
-
         sources = [
             RAGSourceCitation(
                 chunk_id=chunk.chunk_id,
@@ -150,11 +140,89 @@ class RAGService:
             )
             for chunk in retrieved_chunks
         ]
+        return sources, messages
+
+    def _build_chat_request(
+        self,
+        messages: list[ChatMessage],
+        request: RAGQueryRequest,
+    ) -> ChatCompletionRequest:
+        """Build a ChatCompletionRequest forwarding LLM overrides from a RAG query."""
+        return ChatCompletionRequest(
+            messages=messages,
+            model=request.model,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+        )
+
+    async def answer_question(
+        self,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        request: RAGQueryRequest,
+    ) -> RAGResponse:
+        """Execute the end-to-end RAG pipeline for a workspace.
+
+        1. Validates that the workspace exists (raises 404 if missing).
+        2. Retrieves relevant chunks via VectorSearchService.
+        3. Constructs a grounded prompt.
+        4. Synthesizes an answer via ChatService.
+        5. Compiles verified citations and usage telemetry into a RAGResponse.
+        """
+        sources, messages = await self.prepare_rag_context(
+            session=session,
+            workspace_id=workspace_id,
+            request=request,
+        )
+        chat_request = self._build_chat_request(messages, request)
+        chat_response = await self.chat_service.complete(chat_request)
 
         return RAGResponse(
             answer=chat_response.message,
             sources=sources,
             model=chat_response.model,
             usage=chat_response.usage,
-            context_found=context_found,
+            context_found=len(sources) > 0,
         )
+
+    async def stream_rag_events(
+        self,
+        sources: list[RAGSourceCitation],
+        messages: list[ChatMessage],
+        request: RAGQueryRequest,
+    ) -> AsyncGenerator[str, None]:
+        """Yield SSE frames for pre-retrieved RAG sources and streamed LLM tokens."""
+        sources_payload = [source.model_dump(mode="json") for source in sources]
+        yield _format_sse_event("sources", {"sources": sources_payload})
+
+        chat_request = self._build_chat_request(messages, request)
+        try:
+            async for token in self.chat_service.stream(chat_request):
+                yield _format_sse_event("token", {"token": token})
+            yield _format_sse_event("done", {"finish_reason": "stop"})
+        except Exception as exc:
+            if isinstance(exc, LLMError):
+                logger.warning("LLM error during RAG SSE stream: %s", exc)
+            else:
+                logger.exception("Unexpected error during RAG SSE stream")
+            error_message = str(exc) or exc.__class__.__name__
+            yield _format_sse_event("error", {"error": error_message})
+
+    async def answer_question_stream(
+        self,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        request: RAGQueryRequest,
+    ) -> AsyncGenerator[str, None]:
+        """Execute retrieval and stream grounded RAG answer events as SSE frames."""
+        sources, messages = await self.prepare_rag_context(
+            session=session,
+            workspace_id=workspace_id,
+            request=request,
+        )
+        async for frame in self.stream_rag_events(
+            sources=sources,
+            messages=messages,
+            request=request,
+        ):
+            yield frame

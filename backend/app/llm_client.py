@@ -10,6 +10,7 @@ configuration — it does not know about FastAPI or HTTP endpoints.
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import openai
@@ -46,6 +47,28 @@ class OpenAIClient:
     async def close(self) -> None:
         """Close the underlying async HTTP client."""
         await self._client.close()
+
+    def _build_completion_params(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Resolve model configuration overrides and build SDK request params."""
+        resolved_model = model or self._settings.openai_model
+        resolved_temperature = (
+            temperature if temperature is not None else self._settings.openai_temperature
+        )
+        resolved_max_tokens = max_tokens or self._settings.openai_max_tokens
+
+        return {
+            "model": resolved_model,
+            "messages": messages,
+            "temperature": resolved_temperature,
+            "max_tokens": resolved_max_tokens,
+        }
 
     async def create_chat_completion(
         self,
@@ -88,26 +111,20 @@ class OpenAIClient:
         LLMError
             Any other unexpected provider error.
         """
-        resolved_model = model or self._settings.openai_model
-        resolved_temperature = (
-            temperature if temperature is not None else self._settings.openai_temperature
+        params = self._build_completion_params(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
         )
-        resolved_max_tokens = max_tokens or self._settings.openai_max_tokens
-
-        params: dict[str, Any] = {
-            "model": resolved_model,
-            "messages": messages,
-            "temperature": resolved_temperature,
-            "max_tokens": resolved_max_tokens,
-        }
 
         logger.info(
             "Sending chat completion request: model=%s, messages=%d, "
             "temperature=%.2f, max_tokens=%d",
-            resolved_model,
+            params["model"],
             len(messages),
-            resolved_temperature,
-            resolved_max_tokens,
+            params["temperature"],
+            params["max_tokens"],
         )
 
         try:
@@ -125,3 +142,42 @@ class OpenAIClient:
             )
 
         return response
+
+    async def create_chat_completion_stream(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """Stream chat completion token deltas asynchronously from the provider."""
+        params = self._build_completion_params(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        params["stream"] = True
+
+        logger.info(
+            "Sending streaming chat completion request: model=%s, messages=%d, "
+            "temperature=%.2f, max_tokens=%d",
+            params["model"],
+            len(messages),
+            params["temperature"],
+            params["max_tokens"],
+        )
+
+        try:
+            stream = await self._client.chat.completions.create(**params)
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                content = getattr(delta, "content", None) if delta is not None else None
+                if content:
+                    yield content
+        except Exception as exc:
+            raise map_openai_exception(
+                exc, operation="streaming chat completion"
+            ) from exc

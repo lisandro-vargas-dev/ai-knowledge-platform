@@ -5,12 +5,18 @@ All tests use mocks — no real API calls are made.
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 import pytest
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
+from openai.types.chat.chat_completion_chunk import (
+    ChatCompletionChunk,
+    Choice as ChunkChoice,
+    ChoiceDelta,
+)
 from openai.types.completion_usage import CompletionUsage
 
 from app.config import Settings
@@ -287,3 +293,116 @@ class TestOpenAIClientErrors:
         ):
             with pytest.raises(LLMError, match="unexpected failure"):
                 await client.create_chat_completion(self._messages())
+
+
+def _fake_stream_chunk(
+    content: str | None = None,
+    *,
+    role: str | None = None,
+    finish_reason: str | None = None,
+    empty_choices: bool = False,
+) -> ChatCompletionChunk:
+    """Build a realistic ChatCompletionChunk for streaming tests."""
+    choices = (
+        []
+        if empty_choices
+        else [
+            ChunkChoice(
+                index=0,
+                delta=ChoiceDelta(role=role, content=content),  # type: ignore[arg-type]
+                finish_reason=finish_reason,  # type: ignore[arg-type]
+            )
+        ]
+    )
+    return ChatCompletionChunk(
+        id="chatcmpl-stream-123",
+        created=1700000000,
+        model="gpt-4o-mini",
+        object="chat.completion.chunk",
+        choices=choices,
+    )
+
+
+class TestOpenAIClientStreaming:
+    """Verify streaming token generation and exception mapping."""
+
+    async def test_stream_yields_token_deltas_in_order(self) -> None:
+        settings = _make_settings()
+        client = OpenAIClient(settings)
+
+        async def _mock_stream() -> AsyncGenerator[ChatCompletionChunk, None]:
+            yield _fake_stream_chunk(role="assistant", content=None)
+            yield _fake_stream_chunk(content="Hello")
+            yield _fake_stream_chunk(content=", ")
+            yield _fake_stream_chunk(empty_choices=True)
+            yield _fake_stream_chunk(content="world!")
+            yield _fake_stream_chunk(content=None, finish_reason="stop")
+
+        with patch.object(
+            client._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            return_value=_mock_stream(),
+        ) as mock_create:
+            tokens = [
+                token
+                async for token in client.create_chat_completion_stream(
+                    messages=[{"role": "user", "content": "Greet me"}],
+                    model="gpt-4o",
+                    temperature=0.1,
+                    max_tokens=128,
+                )
+            ]
+
+        assert tokens == ["Hello", ", ", "world!"]
+        call_kwargs = mock_create.call_args[1]
+        assert call_kwargs["stream"] is True
+        assert call_kwargs["model"] == "gpt-4o"
+        assert call_kwargs["temperature"] == 0.1
+        assert call_kwargs["max_tokens"] == 128
+
+    async def test_stream_maps_initial_create_exception(self) -> None:
+        client = OpenAIClient(_make_settings())
+        mock_response = MagicMock()
+        mock_response.status_code = 429
+        mock_response.headers = {}
+        mock_response.json.return_value = {"error": {"message": "rate limited"}}
+
+        with patch.object(
+            client._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            side_effect=openai.RateLimitError(
+                message="rate limited",
+                response=mock_response,
+                body={"error": {"message": "rate limited"}},
+            ),
+        ):
+            with pytest.raises(LLMRateLimitError, match="Rate limit exceeded"):
+                async for _ in client.create_chat_completion_stream(
+                    messages=[{"role": "user", "content": "Hi"}]
+                ):
+                    pass
+
+    async def test_stream_maps_mid_stream_exception(self) -> None:
+        client = OpenAIClient(_make_settings())
+        mock_request = MagicMock()
+
+        async def _failing_stream() -> AsyncGenerator[ChatCompletionChunk, None]:
+            yield _fake_stream_chunk(content="Partial ")
+            raise openai.APITimeoutError(request=mock_request)
+
+        with patch.object(
+            client._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            return_value=_failing_stream(),
+        ):
+            collected: list[str] = []
+            with pytest.raises(LLMTimeoutError, match="timed out"):
+                async for token in client.create_chat_completion_stream(
+                    messages=[{"role": "user", "content": "Hi"}]
+                ):
+                    collected.append(token)
+
+            assert collected == ["Partial "]

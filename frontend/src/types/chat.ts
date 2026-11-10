@@ -33,6 +33,57 @@ export interface BackendErrorPayload {
   detail?: string | Array<{ msg?: string }> | null;
 }
 
+export interface RAGSourceCitation {
+  chunk_id: string;
+  document_id: string;
+  document_name: string;
+  chunk_index: number;
+  content: string;
+  similarity_score: number;
+  metadata_json?: Record<string, unknown> | null;
+}
+
+export interface RAGQueryRequest {
+  question: string;
+  top_k?: number;
+  score_threshold?: number;
+  model?: string | null;
+  temperature?: number | null;
+  max_tokens?: number | null;
+}
+
+export interface StreamDoneMeta {
+  finish_reason: string;
+}
+
+export interface StreamRAGOptions {
+  top_k?: number;
+  score_threshold?: number;
+  model?: string | null;
+  temperature?: number | null;
+  max_tokens?: number | null;
+  signal?: AbortSignal;
+  onSources?: (sources: RAGSourceCitation[]) => void;
+  onToken?: (token: string) => void;
+  onDone?: (meta: StreamDoneMeta) => void;
+  onError?: (error: string) => void;
+}
+
+export interface WorkspaceItem {
+  id: string;
+  name: string;
+  description?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceListResponse {
+  items: WorkspaceItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export interface UIMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -40,6 +91,8 @@ export interface UIMessage {
   createdAt: string;
   model?: string;
   usage?: UsageInfo | null;
+  sources?: RAGSourceCitation[];
+  isStreaming?: boolean;
 }
 
 export interface ChatSettings {

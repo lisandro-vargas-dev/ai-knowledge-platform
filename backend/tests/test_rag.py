@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import AsyncClient
 
 from app.chat_service import ChatService
+from app.exceptions import LLMProviderError
 from app.main import app
 from app.routers.rag import get_rag_service
 from app.schemas.chat import ChatCompletionResponse, UsageInfo
@@ -274,3 +278,203 @@ class TestRAGApiEndpoint:
             json={"question": "Hello?", "score_threshold": 1.5},
         )
         assert res_thresh.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Integration tests for POST /workspaces/{workspace_id}/rag/stream (Milestone 8)
+# ---------------------------------------------------------------------------
+
+
+def _parse_sse_events(body: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse raw SSE text payload into ordered (event_name, json_data) tuples."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        assert event_name, f"Missing event name in SSE block: {block!r}"
+        assert data_lines, f"Missing data payload in SSE block: {block!r}"
+        events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+class TestRAGStreamingEndpoint:
+    """Integration and unit tests for POST /workspaces/{workspace_id}/rag/stream."""
+
+    @pytest.fixture
+    def mock_streaming_chat_service(self) -> MagicMock:
+        """Create a mock ChatService supporting async token streaming."""
+        mock_svc = MagicMock(spec=ChatService)
+
+        async def _stream_side_effect(request) -> AsyncGenerator[str, None]:
+            sys_message = request.messages[0].content
+            if "No relevant documents or information were found" in sys_message:
+                for tok in ["No ", "relevant ", "information ", "found."]:
+                    yield tok
+            else:
+                for tok in ["According to ", "[Source 1], ", "Mars has ", "Olympus Mons."]:
+                    yield tok
+
+        mock_svc.stream = MagicMock(side_effect=_stream_side_effect)
+        return mock_svc
+
+    @pytest.fixture(autouse=True)
+    def override_rag_service(self, mock_streaming_chat_service: MagicMock):
+        """Override get_rag_service dependency with streaming-mocked ChatService."""
+        rag_svc = RAGService(chat_service=mock_streaming_chat_service)
+        app.dependency_overrides[get_rag_service] = lambda: rag_svc
+        yield rag_svc
+        app.dependency_overrides.pop(get_rag_service, None)
+
+    async def test_rag_stream_end_to_end_success(self, async_client: AsyncClient) -> None:
+        """Verify SSE headers, content-type, and sources -> token -> done sequence."""
+        ws_res = await async_client.post("/workspaces", json={"name": "Streaming Mars WS"})
+        assert ws_res.status_code == 201
+        workspace_id = ws_res.json()["id"]
+
+        doc_content = (
+            "Olympus Mons on Mars is the tallest volcano in the Solar System."
+        ).encode("utf-8")
+        up_res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("mars_stream.txt", doc_content, "text/plain")},
+        )
+        assert up_res.status_code == 201
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "What is the tallest volcano on Mars?", "top_k": 3},
+        ) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert response.headers.get("cache-control") == "no-cache"
+            assert response.headers.get("x-accel-buffering") == "no"
+            raw_body = (await response.aread()).decode("utf-8")
+
+        events = _parse_sse_events(raw_body)
+        assert len(events) >= 3
+        assert events[0][0] == "sources"
+        assert events[-1] == ("done", {"finish_reason": "stop"})
+
+        sources = events[0][1]["sources"]
+        assert len(sources) >= 1
+        assert sources[0]["document_name"] == "mars_stream.txt"
+        assert "Olympus Mons" in sources[0]["content"]
+        assert uuid.UUID(sources[0]["chunk_id"])
+        assert uuid.UUID(sources[0]["document_id"])
+
+        token_events = events[1:-1]
+        assert all(name == "token" for name, _ in token_events)
+        combined_answer = "".join(payload["token"] for _, payload in token_events)
+        assert combined_answer == "According to [Source 1], Mars has Olympus Mons."
+
+    async def test_rag_stream_empty_workspace_emits_empty_sources(
+        self, async_client: AsyncClient
+    ) -> None:
+        """Verify empty workspace stream emits sources=[] then tokens and done."""
+        ws_res = await async_client.post("/workspaces", json={"name": "Empty Stream WS"})
+        assert ws_res.status_code == 201
+        workspace_id = ws_res.json()["id"]
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "What is dark matter?"},
+        ) as response:
+            assert response.status_code == 200
+            raw_body = (await response.aread()).decode("utf-8")
+
+        events = _parse_sse_events(raw_body)
+        assert events[0] == ("sources", {"sources": []})
+        assert events[-1] == ("done", {"finish_reason": "stop"})
+        answer = "".join(p["token"] for name, p in events if name == "token")
+        assert answer == "No relevant information found."
+
+    async def test_rag_stream_mid_generation_error_emits_error_event(
+        self,
+        async_client: AsyncClient,
+        mock_streaming_chat_service: MagicMock,
+    ) -> None:
+        """Verify mid-stream LLM exception emits an SSE error event without crashing."""
+
+        async def _failing_stream(request) -> AsyncGenerator[str, None]:
+            yield "Partial "
+            raise LLMProviderError("Upstream stream failed")
+
+        mock_streaming_chat_service.stream = MagicMock(side_effect=_failing_stream)
+
+        ws_res = await async_client.post("/workspaces", json={"name": "Failing Stream WS"})
+        assert ws_res.status_code == 201
+        workspace_id = ws_res.json()["id"]
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Trigger mid-stream error"},
+        ) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            raw_body = (await response.aread()).decode("utf-8")
+
+        events = _parse_sse_events(raw_body)
+        assert [name for name, _ in events] == ["sources", "token", "error"]
+        assert events[1][1] == {"token": "Partial "}
+        assert events[2][1] == {"error": "Upstream stream failed"}
+
+    async def test_rag_stream_nonexistent_workspace_returns_404(
+        self, async_client: AsyncClient
+    ) -> None:
+        """Verify nonexistent workspace returns HTTP 404 before starting SSE stream."""
+        random_id = uuid.uuid4()
+        res = await async_client.post(
+            f"/workspaces/{random_id}/rag/stream",
+            json={"question": "Hello?"},
+        )
+        assert res.status_code == 404
+        assert f"Workspace '{random_id}' not found." in res.json()["detail"]
+
+    async def test_rag_stream_invalid_request_returns_422(
+        self, async_client: AsyncClient
+    ) -> None:
+        """Verify invalid request parameters return HTTP 422."""
+        ws_res = await async_client.post("/workspaces", json={"name": "Stream Validation WS"})
+        workspace_id = ws_res.json()["id"]
+
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": ""},
+        )
+        assert res.status_code == 422
+
+    async def test_rag_service_answer_question_stream_direct(
+        self,
+        db_session,
+        override_rag_service: RAGService,
+    ) -> None:
+        """Verify RAGService.answer_question_stream yields ordered SSE frames."""
+        from app.models.workspace import Workspace
+
+        ws = Workspace(name="Direct Stream WS")
+        db_session.add(ws)
+        await db_session.commit()
+        await db_session.refresh(ws)
+
+        frames = [
+            frame
+            async for frame in override_rag_service.answer_question_stream(
+                session=db_session,
+                workspace_id=ws.id,
+                request=RAGQueryRequest(question="Direct check"),
+            )
+        ]
+
+        events = _parse_sse_events("".join(frames))
+        assert events[0][0] == "sources"
+        assert events[-1] == ("done", {"finish_reason": "stop"})

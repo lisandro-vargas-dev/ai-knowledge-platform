@@ -3,6 +3,10 @@ import type {
   ChatCompletionRequest,
   ChatCompletionResponse,
   HealthResponse,
+  RAGQueryRequest,
+  RAGSourceCitation,
+  StreamRAGOptions,
+  WorkspaceListResponse,
 } from '../types/chat';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -127,4 +131,239 @@ export async function createChatCompletion(
   }
 
   return (await response.json()) as ChatCompletionResponse;
+}
+
+export async function listWorkspaces(
+  limit = 50,
+  offset = 0,
+): Promise<WorkspaceListResponse> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/workspaces?limit=${limit}&offset=${offset}`);
+  } catch (err) {
+    throw new ApiError(
+      0,
+      'Failed to connect to backend service',
+      err instanceof Error ? err.message : String(err),
+      true,
+    );
+  }
+
+  if (!response.ok) {
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    throw parseErrorResponse(response.status, data);
+  }
+
+  return (await response.json()) as WorkspaceListResponse;
+}
+
+export interface ParsedSSEFrame {
+  event: string;
+  data: string;
+}
+
+export function parseSSEFrame(rawFrame: string): ParsedSSEFrame | null {
+  let eventName = 'message';
+  const dataLines: string[] = [];
+
+  for (const line of rawFrame.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) {
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim() || 'message';
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return null;
+  }
+
+  return {
+    event: eventName,
+    data: dataLines.join('\n'),
+  };
+}
+
+function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
+  const parsed = parseSSEFrame(rawFrame);
+  if (!parsed) {
+    return;
+  }
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(parsed.data) as Record<string, unknown>;
+  } catch (err) {
+    options.onError?.(
+      err instanceof Error ? `Invalid stream payload: ${err.message}` : 'Invalid stream payload',
+    );
+    return;
+  }
+
+  switch (parsed.event) {
+    case 'sources': {
+      const sources = Array.isArray(payload.sources)
+        ? (payload.sources as RAGSourceCitation[])
+        : [];
+      options.onSources?.(sources);
+      break;
+    }
+    case 'token': {
+      if (typeof payload.token === 'string') {
+        options.onToken?.(payload.token);
+      }
+      break;
+    }
+    case 'done': {
+      const finishReason =
+        typeof payload.finish_reason === 'string' ? payload.finish_reason : 'stop';
+      options.onDone?.({ finish_reason: finishReason });
+      break;
+    }
+    case 'error': {
+      const errorMessage =
+        typeof payload.error === 'string' ? payload.error : 'Streaming generation failed';
+      options.onError?.(errorMessage);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+export async function streamRAGResponse(
+  workspaceId: string,
+  question: string,
+  options: StreamRAGOptions = {},
+): Promise<void> {
+  if (options.signal?.aborted) {
+    return;
+  }
+
+  const requestBody: RAGQueryRequest = {
+    question,
+    top_k: options.top_k,
+    score_threshold: options.score_threshold,
+    model: options.model,
+    temperature: options.temperature,
+    max_tokens: options.max_tokens,
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/rag/stream`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
+        },
+        body: JSON.stringify(requestBody),
+        signal: options.signal,
+      },
+    );
+  } catch (err) {
+    if (isAbortError(err, options.signal)) {
+      return;
+    }
+    throw new ApiError(
+      0,
+      'Failed to connect to backend service',
+      err instanceof Error ? err.message : String(err),
+      true,
+    );
+  }
+
+  if (!response.ok) {
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    throw parseErrorResponse(response.status, data);
+  }
+
+  if (!response.body) {
+    throw new ApiError(502, 'Streaming response body is unavailable.', null, true);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  const frameSeparator = /\r?\n\r?\n/;
+
+  const drainBuffer = () => {
+    let match: RegExpExecArray | null;
+    while ((match = frameSeparator.exec(buffer)) !== null) {
+      const rawFrame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      if (rawFrame.trim()) {
+        dispatchSSEFrame(rawFrame, options);
+      }
+    }
+  };
+
+  const handleAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  options.signal?.addEventListener('abort', handleAbort, { once: true });
+
+  try {
+    while (true) {
+      if (options.signal?.aborted) {
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      drainBuffer();
+    }
+
+    if (!options.signal?.aborted) {
+      buffer += decoder.decode();
+      drainBuffer();
+      if (buffer.trim()) {
+        dispatchSSEFrame(buffer, options);
+      }
+    }
+  } catch (err) {
+    if (isAbortError(err, options.signal)) {
+      return;
+    }
+    throw err instanceof ApiError
+      ? err
+      : new ApiError(
+          0,
+          'Stream reading interrupted',
+          err instanceof Error ? err.message : String(err),
+          true,
+        );
+  } finally {
+    options.signal?.removeEventListener('abort', handleAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader lock already released or stream closed.
+    }
+  }
 }

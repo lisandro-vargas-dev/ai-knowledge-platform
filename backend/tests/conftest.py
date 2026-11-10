@@ -6,7 +6,73 @@ using SQLite in-memory for fast, zero-dependency unit tests.
 
 from __future__ import annotations
 
+import asyncio
+import socket
+import sys
 from typing import AsyncGenerator
+
+if sys.platform == "win32":
+    def _loopback_socketpair_permitted() -> bool:
+        """Return True if loopback TCP connections are permitted in this environment."""
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        csock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            lsock.bind(("127.0.0.1", 0))
+            lsock.listen(1)
+            csock.settimeout(0.2)
+            csock.connect(lsock.getsockname())
+            return True
+        except OSError:
+            return False
+        finally:
+            csock.close()
+            lsock.close()
+
+    if _loopback_socketpair_permitted():
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    else:
+        import _overlapped
+
+        class _DummyWakeupSocket:
+            """No-op socket placeholder when loopback TCP self-pipes are blocked."""
+
+            def fileno(self) -> int:
+                return -1
+
+            def close(self) -> None:
+                pass
+
+        class _SandboxSafeProactorEventLoop(asyncio.ProactorEventLoop):
+            """ProactorEventLoop that uses IOCP wakeup instead of socket.socketpair()."""
+
+            def _make_self_pipe(self) -> None:
+                self._wakeup_ov = _overlapped.Overlapped(0)
+                self._ssock = _DummyWakeupSocket()  # type: ignore[assignment]
+                self._csock = _DummyWakeupSocket()  # type: ignore[assignment]
+                self._internal_fds += 1
+
+            def _close_self_pipe(self) -> None:
+                super()._close_self_pipe()
+                self._wakeup_ov = None
+
+            def _loop_self_reading(self, f=None) -> None:
+                return
+
+            def _write_to_self(self) -> None:
+                proactor = self._proactor
+                ov = getattr(self, "_wakeup_ov", None)
+                if proactor is not None and ov is not None:
+                    _overlapped.PostQueuedCompletionStatus(
+                        proactor._iocp, 0, 0, ov.address
+                    )
+
+        class _SandboxSafeProactorPolicy(asyncio.WindowsProactorEventLoopPolicy):
+            """Event loop policy returning IOCP-wakeup ProactorEventLoop instances."""
+
+            def new_event_loop(self) -> asyncio.AbstractEventLoop:
+                return _SandboxSafeProactorEventLoop()
+
+        asyncio.set_event_loop_policy(_SandboxSafeProactorPolicy())
 
 import pytest
 from httpx import ASGITransport, AsyncClient

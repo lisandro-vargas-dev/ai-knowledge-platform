@@ -5,11 +5,18 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
 from app.schemas.rag import RAGQueryRequest, RAGResponse
 from app.services.rag_service import RAGService
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/rag",
@@ -50,4 +57,32 @@ async def query_workspace_rag(
         session=session,
         workspace_id=workspace_id,
         request=body,
+    )
+
+
+@router.post(
+    "/stream",
+    status_code=status.HTTP_200_OK,
+    summary="Stream a grounded answer over workspace documents (SSE)",
+)
+async def stream_workspace_rag(
+    workspace_id: uuid.UUID,
+    body: RAGQueryRequest,
+    session: AsyncSession = Depends(get_db_session),
+    service: RAGService = Depends(get_rag_service),
+) -> StreamingResponse:
+    """Stream grounded workspace question answering as Server-Sent Events (SSE)."""
+    sources, messages = await service.prepare_rag_context(
+        session=session,
+        workspace_id=workspace_id,
+        request=body,
+    )
+    return StreamingResponse(
+        service.stream_rag_events(
+            sources=sources,
+            messages=messages,
+            request=body,
+        ),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
     )

@@ -161,3 +161,36 @@ class TestChatService:
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
+
+    async def test_stream_yields_tokens_and_forwards_overrides(self) -> None:
+        async def _mock_token_stream(**kwargs):
+            for tok in ["Hello", " ", "streaming!"]:
+                yield tok
+
+        mock_client = MagicMock()
+        mock_client.create_chat_completion_stream = MagicMock(
+            side_effect=_mock_token_stream
+        )
+
+        service = ChatService(mock_client)
+        request = ChatCompletionRequest(
+            messages=[
+                ChatMessage(role="system", content="Be concise."),
+                ChatMessage(role="user", content="Say hi"),
+            ],
+            model="gpt-4o",
+            temperature=0.3,
+            max_tokens=50,
+        )
+
+        tokens = [token async for token in service.stream(request)]
+
+        assert tokens == ["Hello", " ", "streaming!"]
+        call_kwargs = mock_client.create_chat_completion_stream.call_args[1]
+        assert call_kwargs["messages"] == [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Say hi"},
+        ]
+        assert call_kwargs["model"] == "gpt-4o"
+        assert call_kwargs["temperature"] == 0.3
+        assert call_kwargs["max_tokens"] == 50

@@ -2,10 +2,12 @@ import React from 'react';
 import {
   Coins,
   Cpu,
+  Database,
   RefreshCw,
   RotateCcw,
   Settings as SettingsIcon,
 } from 'lucide-react';
+import type { WorkspaceItem } from '../types/chat';
 
 interface HeaderProps {
   healthStatus: 'online' | 'offline' | 'checking';
@@ -16,6 +18,10 @@ interface HeaderProps {
   onToggleSettings: () => void;
   onClearChat: () => void;
   hasMessages: boolean;
+  workspaces?: WorkspaceItem[];
+  selectedWorkspaceId?: string;
+  onSelectWorkspace?: (workspaceId: string) => void;
+  isStreaming?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -27,6 +33,10 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleSettings,
   onClearChat,
   hasMessages,
+  workspaces = [],
+  selectedWorkspaceId = '',
+  onSelectWorkspace,
+  isStreaming = false,
 }) => {
   return (
     <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-4 py-3 sticky top-0 z-20">
@@ -41,7 +51,7 @@ export const Header: React.FC<HeaderProps> = ({
               AI Knowledge Platform
             </h1>
             <p className="text-xs text-slate-400">
-              Milestone 3 — LLM Chat Interface
+              Milestone 8 — RAG &amp; SSE Streaming Interface
             </p>
           </div>
         </div>
@@ -87,6 +97,33 @@ export const Header: React.FC<HeaderProps> = ({
               />
             </button>
           </div>
+
+          {/* Workspace Selector for RAG Streaming */}
+          {onSelectWorkspace && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
+              <Database className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <select
+                aria-label="Workspace selector"
+                value={selectedWorkspaceId}
+                onChange={(e) => onSelectWorkspace(e.target.value)}
+                disabled={isStreaming}
+                className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer disabled:opacity-50"
+              >
+                <option value="" className="bg-slate-900 text-slate-200">
+                  Direct Chat
+                </option>
+                {workspaces.map((ws) => (
+                  <option
+                    key={ws.id}
+                    value={ws.id}
+                    className="bg-slate-900 text-slate-200"
+                  >
+                    RAG: {ws.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {/* Active Model */}
           <div

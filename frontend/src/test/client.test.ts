@@ -4,6 +4,8 @@ import {
   checkHealth,
   createChatCompletion,
   parseErrorResponse,
+  parseSSEFrame,
+  streamRAGResponse,
 } from '../api/client';
 
 describe('API Client & Error Handling', () => {
@@ -163,6 +165,182 @@ describe('API Client & Error Handling', () => {
         expect(apiErr.status).toBe(429);
         expect(apiErr.isRetryable).toBe(true);
       }
+    });
+  });
+
+  describe('parseSSEFrame & streamRAGResponse', () => {
+    it('parses event and multi-line data fields from raw SSE frame', () => {
+      const parsed = parseSSEFrame(': comment\nevent: token\ndata: {"token":"hi"}\n');
+      expect(parsed).toEqual({ event: 'token', data: '{"token":"hi"}' });
+      expect(parseSSEFrame(': keepalive')).toBeNull();
+    });
+
+    it('decodes sources, split token chunks, and done events across buffer boundaries', async () => {
+      const encoder = new TextEncoder();
+      const sourceObj = {
+        chunk_id: '11111111-1111-1111-1111-111111111111',
+        document_id: '22222222-2222-2222-2222-222222222222',
+        document_name: 'mars.txt',
+        chunk_index: 0,
+        content: 'Olympus Mons is tall.',
+        similarity_score: 0.94,
+      };
+      const fullStream = [
+        `event: sources\ndata: ${JSON.stringify({ sources: [sourceObj] })}\n\n`,
+        'event: token\ndata: {"token":"Hello "}\n\n',
+        'event: token\ndata: {"token":"Mars!"}\n\n',
+        'event: done\ndata: {"finish_reason":"stop"}\n\n',
+      ].join('');
+
+      // Split into intentionally awkward chunk boundaries mid-event and mid-JSON
+      const bytes = encoder.encode(fullStream);
+      const splitPoints = [18, 47, bytes.length - 25, bytes.length];
+      let offset = 0;
+      const byteChunks = splitPoints.map((end) => {
+        const slice = bytes.slice(offset, end);
+        offset = end;
+        return slice;
+      });
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of byteChunks) {
+            controller.enqueue(chunk);
+          }
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const receivedSources: unknown[] = [];
+      const receivedTokens: string[] = [];
+      const doneMetas: Array<{ finish_reason: string }> = [];
+      const errors: string[] = [];
+
+      await streamRAGResponse('ws-123', 'Tell me about Mars', {
+        top_k: 4,
+        onSources: (sources) => receivedSources.push(...sources),
+        onToken: (token) => receivedTokens.push(token),
+        onDone: (meta) => doneMetas.push(meta),
+        onError: (err) => errors.push(err),
+      });
+
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        '/api/workspaces/ws-123/rag/stream',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+          },
+          body: JSON.stringify({ question: 'Tell me about Mars', top_k: 4 }),
+        }),
+      );
+      expect(receivedSources).toEqual([sourceObj]);
+      expect(receivedTokens.join('')).toBe('Hello Mars!');
+      expect(doneMetas).toEqual([{ finish_reason: 'stop' }]);
+      expect(errors).toEqual([]);
+    });
+
+    it('invokes onError when backend emits an SSE error event', async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('event: error\ndata: {"error":"Stream interrupted"}\n\n'),
+          );
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const errors: string[] = [];
+      await streamRAGResponse('ws-123', 'Fail', {
+        onError: (msg) => errors.push(msg),
+      });
+
+      expect(errors).toEqual(['Stream interrupted']);
+    });
+
+    it('throws ApiError on non-OK HTTP status before streaming', async () => {
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: async () => ({ detail: "Workspace 'missing' not found." }),
+      });
+
+      await expect(streamRAGResponse('missing', 'Hello')).rejects.toMatchObject({
+        status: 404,
+        message: "Workspace 'missing' not found.",
+      });
+    });
+
+    it('cleanly terminates stream consumption when AbortSignal aborts mid-stream', async () => {
+      const encoder = new TextEncoder();
+      const abortController = new AbortController();
+      let readCount = 0;
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          readCount += 1;
+          if (readCount === 1) {
+            controller.enqueue(encoder.encode('event: token\ndata: {"token":"First "}\n\n'));
+            return;
+          }
+          // Wait on second pull until cancelled by abort
+          return new Promise(() => {});
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const tokens: string[] = [];
+      const doneCalls: unknown[] = [];
+      const errorCalls: unknown[] = [];
+
+      const streamPromise = streamRAGResponse('ws-123', 'Abort test', {
+        signal: abortController.signal,
+        onToken: (tok) => {
+          tokens.push(tok);
+          abortController.abort();
+        },
+        onDone: (meta) => doneCalls.push(meta),
+        onError: (err) => errorCalls.push(err),
+      });
+
+      await expect(streamPromise).resolves.toBeUndefined();
+      expect(tokens).toEqual(['First ']);
+      expect(doneCalls).toEqual([]);
+      expect(errorCalls).toEqual([]);
+    });
+
+    it('returns immediately if AbortSignal is already aborted before request', async () => {
+      const abortController = new AbortController();
+      abortController.abort();
+      globalThis.fetch = vi.fn();
+
+      await expect(
+        streamRAGResponse('ws-123', 'Already aborted', {
+          signal: abortController.signal,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(globalThis.fetch).not.toHaveBeenCalled();
     });
   });
 });

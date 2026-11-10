@@ -10,6 +10,7 @@ interface MessageListProps {
 
 export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const hasStreamingMessage = messages.some((message) => message.isStreaming);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -38,9 +39,9 @@ export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading })
             <div className="text-left text-xs text-slate-400 bg-slate-950/70 p-3 rounded-lg border border-slate-800/80 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <span className="font-semibold text-slate-300">Milestone 3 Scope Note:</span>
+                <span className="font-semibold text-slate-300">Milestone 8 — Direct &amp; RAG Streaming:</span>
                 <p className="text-[11px] leading-normal text-slate-400">
-                  This interface provides direct LLM chat completions. Document uploads, workspaces, PostgreSQL persistence, and RAG citations are reserved for future milestones.
+                  Use Direct Chat for ungrounded completions or select a workspace in the header to stream grounded RAG answers with real-time token deltas and source citations.
                 </p>
               </div>
             </div>
@@ -52,7 +53,7 @@ export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading })
         )}
 
         {/* Loading Indicator */}
-        {isLoading && (
+        {isLoading && !hasStreamingMessage && (
           <div
             data-testid="loading-indicator"
             className="flex items-center gap-3 py-3 px-4 rounded-xl bg-slate-900/40 border border-slate-800/60 mr-4 md:mr-12 animate-pulse text-xs text-slate-400"

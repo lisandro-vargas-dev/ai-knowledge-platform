@@ -11,11 +11,17 @@ export default function App() {
   const {
     messages,
     isLoading,
+    isStreaming,
     error,
     settings,
+    workspaces,
+    selectedWorkspaceId,
+    setSelectedWorkspaceId,
+    refreshWorkspaces,
     totalTokensUsed,
     activeModel,
     sendMessage,
+    stopGeneration,
     retryLastMessage,
     clearChat,
     dismissError,
@@ -38,19 +44,25 @@ export default function App() {
     setHealthStatus('checking');
     const nextStatus = await fetchHealthStatus();
     setHealthStatus(nextStatus);
-  }, [fetchHealthStatus]);
+    if (nextStatus === 'online') {
+      void refreshWorkspaces();
+    }
+  }, [fetchHealthStatus, refreshWorkspaces]);
 
   useEffect(() => {
     let active = true;
     void fetchHealthStatus().then((nextStatus) => {
       if (active) {
         setHealthStatus(nextStatus);
+        if (nextStatus === 'online') {
+          void refreshWorkspaces();
+        }
       }
     });
     return () => {
       active = false;
     };
-  }, [fetchHealthStatus]);
+  }, [fetchHealthStatus, refreshWorkspaces]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
@@ -63,6 +75,10 @@ export default function App() {
         onToggleSettings={() => setIsSettingsOpen((prev) => !prev)}
         onClearChat={clearChat}
         hasMessages={messages.length > 0}
+        workspaces={workspaces}
+        selectedWorkspaceId={selectedWorkspaceId}
+        onSelectWorkspace={setSelectedWorkspaceId}
+        isStreaming={isStreaming}
       />
 
       <SettingsPanel
@@ -80,7 +96,12 @@ export default function App() {
         isRetrying={isLoading}
       />
 
-      <ChatInput onSendMessage={sendMessage} isLoading={isLoading} />
+      <ChatInput
+        onSendMessage={sendMessage}
+        isLoading={isLoading}
+        isStreaming={isStreaming}
+        onStopGeneration={stopGeneration}
+      />
     </div>
   );
 }

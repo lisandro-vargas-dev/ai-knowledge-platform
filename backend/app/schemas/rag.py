@@ -5,13 +5,15 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from app.schemas.chat import UsageInfo
 
 
 class RAGQueryRequest(BaseModel):
     """Incoming request for question answering over workspace documents."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     question: str = Field(
         ...,
@@ -29,6 +31,7 @@ class RAGQueryRequest(BaseModel):
         default=0.0,
         ge=0.0,
         le=1.0,
+        validation_alias=AliasChoices("score_threshold", "similarity_threshold"),
         description="Minimum cosine similarity threshold for retrieved chunks.",
     )
     model: str | None = Field(

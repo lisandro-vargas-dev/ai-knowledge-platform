@@ -8,6 +8,7 @@ but not HTTP concerns.
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator
 
 from openai.types.chat import ChatCompletion
 
@@ -27,6 +28,15 @@ class ChatService:
     def __init__(self, client: OpenAIClient) -> None:
         self._client = client
 
+    def _to_message_dicts(
+        self, request: ChatCompletionRequest
+    ) -> list[dict[str, str]]:
+        """Serialize schema messages into provider-compatible role/content dicts."""
+        return [
+            {"role": msg.role, "content": msg.content}
+            for msg in request.messages
+        ]
+
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         """Execute a chat completion asynchronously and return a structured response.
 
@@ -40,10 +50,7 @@ class ChatService:
         ChatCompletionResponse
             The assistant's message, resolved model name, and usage info.
         """
-        messages = [
-            {"role": msg.role, "content": msg.content}
-            for msg in request.messages
-        ]
+        messages = self._to_message_dicts(request)
 
         completion: ChatCompletion = await self._client.create_chat_completion(
             messages=messages,
@@ -70,3 +77,17 @@ class ChatService:
             model=completion.model,
             usage=usage,
         )
+
+    async def stream(
+        self,
+        request: ChatCompletionRequest,
+    ) -> AsyncGenerator[str, None]:
+        """Execute a streaming chat completion asynchronously, yielding token deltas."""
+        messages = self._to_message_dicts(request)
+        async for token in self._client.create_chat_completion_stream(
+            messages=messages,
+            model=request.model,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+        ):
+            yield token

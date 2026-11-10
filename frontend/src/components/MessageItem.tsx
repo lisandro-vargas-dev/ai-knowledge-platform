@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Bot, Cpu, User } from 'lucide-react';
+import { Bot, Cpu, FileText, Loader2, User } from 'lucide-react';
 import type { UIMessage } from '../types/chat';
 
 interface MessageItemProps {
@@ -47,7 +47,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
         <div className="text-sm text-slate-100 leading-relaxed">
           {isUser ? (
             <p className="whitespace-pre-wrap">{message.content}</p>
-          ) : (
+          ) : message.content ? (
             <ReactMarkdown
               components={{
                 p: ({ children }) => <p className="mb-2 last:mb-0 leading-relaxed">{children}</p>,
@@ -75,8 +75,53 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
             >
               {message.content}
             </ReactMarkdown>
+          ) : message.isStreaming ? (
+            <span className="inline-flex items-center gap-2 text-xs text-slate-400">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+              <span>Streaming response...</span>
+            </span>
+          ) : null}
+          {!isUser && message.isStreaming && message.content && (
+            <span
+              data-testid="streaming-cursor"
+              className="inline-block w-2 h-4 ml-1 align-middle bg-indigo-400 animate-pulse rounded-xs"
+            />
           )}
         </div>
+
+        {/* Retrieved RAG Source Citations */}
+        {!isUser && message.sources && message.sources.length > 0 && (
+          <div
+            data-testid="message-sources"
+            className="pt-2 border-t border-slate-800/80 space-y-2"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-300 uppercase tracking-wide">
+              <FileText className="w-3.5 h-3.5" />
+              <span>Sources ({message.sources.length})</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2">
+              {message.sources.map((source, index) => (
+                <div
+                  key={`${source.chunk_id}-${index}`}
+                  data-testid="source-citation-item"
+                  className="rounded-lg bg-slate-950/70 border border-slate-800/90 px-3 py-2 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-slate-200 truncate">
+                      [Source {index + 1}] {source.document_name} (Chunk #{source.chunk_index})
+                    </span>
+                    <span className="font-mono text-indigo-400 shrink-0">
+                      {(source.similarity_score * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
+                    {source.content}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Assistant telemetry footer */}
         {!isUser && (message.model || message.usage) && (
