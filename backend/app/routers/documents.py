@@ -30,14 +30,23 @@ router = APIRouter(
     tags=["documents"],
 )
 
-_document_service = DocumentService()
+_document_service: DocumentService | None = None
 MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
 UPLOAD_READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
 def get_document_service() -> DocumentService:
     """Dependency provider for DocumentService."""
+    global _document_service
+    if _document_service is None:
+        _document_service = DocumentService()
     return _document_service
+
+
+def set_document_service(service: DocumentService | None) -> None:
+    """Configure or clear the application-scoped DocumentService."""
+    global _document_service
+    _document_service = service
 
 
 @router.post(

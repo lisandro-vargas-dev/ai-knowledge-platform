@@ -16,12 +16,21 @@ router = APIRouter(
     tags=["rag"],
 )
 
-_rag_service = RAGService()
+_rag_service: RAGService | None = None
 
 
 def get_rag_service() -> RAGService:
     """Dependency provider for RAGService."""
+    global _rag_service
+    if _rag_service is None:
+        _rag_service = RAGService()
     return _rag_service
+
+
+def set_rag_service(service: RAGService | None) -> None:
+    """Configure or clear the application-scoped RAGService."""
+    global _rag_service
+    _rag_service = service
 
 
 @router.post(

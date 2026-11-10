@@ -157,9 +157,34 @@ class TestDocumentUploadAndIngestion:
         assert list_res.status_code == 200
         items = list_res.json()["items"]
         assert len(items) == 1
+        doc_id_str = items[0]["id"]
         assert items[0]["filename"] == "broken.txt"
         assert items[0]["status"] == "failed"
         assert "Embedding service timed out" in items[0]["error_message"]
+
+        # Verify zero orphan chunks were persisted via API and DB
+        detail_res = await async_client.get(
+            f"/workspaces/{workspace_id}/documents/{doc_id_str}"
+        )
+        assert detail_res.status_code == 200
+        assert detail_res.json()["chunk_count"] == 0
+
+        chunks_res = await async_client.get(
+            f"/workspaces/{workspace_id}/documents/{doc_id_str}/chunks"
+        )
+        assert chunks_res.status_code == 200
+        assert chunks_res.json()["total"] == 0
+        assert chunks_res.json()["items"] == []
+
+        db_session.expire_all()
+        db_chunk_count = (
+            await db_session.execute(
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == uuid.UUID(doc_id_str)
+                )
+            )
+        ).scalar_one()
+        assert db_chunk_count == 0
 
 
 class TestDocumentRetrievalAndChunks:

@@ -191,3 +191,13 @@ class TestEmbeddingService:
         service = EmbeddingService(settings=settings, client=mock_client)
         with pytest.raises(LLMError, match="unexpected embedding failure"):
             await service.generate_embedding("Test unexpected error")
+
+    async def test_close_closes_async_client(self) -> None:
+        settings = _test_settings()
+        mock_client = MagicMock()
+        mock_client.close = AsyncMock()
+
+        service = EmbeddingService(settings=settings, client=mock_client)
+        await service.close()
+
+        mock_client.close.assert_awaited_once()

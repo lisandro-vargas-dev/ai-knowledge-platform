@@ -34,6 +34,10 @@ class EmbeddingService:
             max_retries=self._settings.openai_max_retries,
         )
 
+    async def close(self) -> None:
+        """Close the underlying async HTTP client."""
+        await self._client.close()
+
     async def generate_embedding(
         self,
         text: str,

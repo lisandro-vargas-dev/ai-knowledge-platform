@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from app.chat_service import ChatService
 from app.config import Settings, get_settings
+from app.db.session import dispose_engine
 from app.exceptions import (
     LLMAuthenticationError,
     LLMError,
@@ -31,11 +32,18 @@ from app.routers import (
     search_router,
     workspaces_router,
 )
+from app.routers.documents import set_document_service
+from app.routers.rag import set_rag_service
+from app.routers.search import set_search_service
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
 )
+from app.services.document_service import DocumentService
+from app.services.embedding_service import EmbeddingService
+from app.services.rag_service import RAGService
+from app.services.vector_search_service import VectorSearchService
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +67,21 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
 
     client = OpenAIClient(settings)
-    _chat_service = ChatService(client)
+    chat_service = ChatService(client)
+    embedding_service = EmbeddingService(settings)
+    document_service = DocumentService(embedding_service=embedding_service)
+    search_service = VectorSearchService(embedding_service=embedding_service)
+    rag_service = RAGService(
+        vector_search_service=search_service,
+        chat_service=chat_service,
+        settings=settings,
+    )
+
+    _chat_service = chat_service
+    set_document_service(document_service)
+    set_search_service(search_service)
+    set_rag_service(rag_service)
+
     logger.info(
         "LLM client initialised — model=%s, base_url=%s, timeout=%.0fs, retries=%d",
         settings.openai_model,
@@ -67,10 +89,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         settings.openai_timeout_seconds,
         settings.openai_max_retries,
     )
-    yield
-    await client.close()
-    _chat_service = None
-    logger.info("Application shutdown complete.")
+    try:
+        yield
+    finally:
+        _chat_service = None
+        set_document_service(None)
+        set_search_service(None)
+        set_rag_service(None)
+        await client.close()
+        await embedding_service.close()
+        await dispose_engine()
+        logger.info("Application shutdown complete.")
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +119,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
 )
 app.include_router(workspaces_router)
 app.include_router(documents_router)

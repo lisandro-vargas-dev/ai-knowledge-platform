@@ -33,3 +33,21 @@ def test_cors_preflight_allows_patch_and_delete():
         assert response.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
         allowed_methods = response.headers.get("access-control-allow-methods", "")
         assert method in allowed_methods
+
+
+def test_cors_preflight_allows_sse_headers():
+    """Verify CORS preflight allows Accept and Cache-Control headers for SSE streaming."""
+    response = client.options(
+        "/chat/completions",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, accept, cache-control",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    allowed_headers = response.headers.get("access-control-allow-headers", "").lower()
+    assert "content-type" in allowed_headers
+    assert "accept" in allowed_headers
+    assert "cache-control" in allowed_headers

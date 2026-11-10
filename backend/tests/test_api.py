@@ -293,3 +293,55 @@ class TestChatCompletionErrors:
 
         assert response.status_code == 502
         assert "Server error" in response.json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# Application lifespan startup & resource teardown
+# ---------------------------------------------------------------------------
+
+
+class TestAppLifespan:
+    """Verify application lifespan initializes and cleanly closes async clients."""
+
+    def test_lifespan_initializes_and_closes_async_clients(self) -> None:
+        from app.routers import documents as documents_router
+        from app.routers import rag as rag_router
+        from app.routers import search as search_router
+        from app.services.embedding_service import EmbeddingService
+
+        orig_llm_close = OpenAIClient.close
+        orig_emb_close = EmbeddingService.close
+        llm_close_calls = 0
+        emb_close_calls = 0
+
+        async def _tracked_llm_close(self_client: OpenAIClient) -> None:
+            nonlocal llm_close_calls
+            llm_close_calls += 1
+            await orig_llm_close(self_client)
+
+        async def _tracked_emb_close(self_service: EmbeddingService) -> None:
+            nonlocal emb_close_calls
+            emb_close_calls += 1
+            await orig_emb_close(self_service)
+
+        with (
+            patch.object(OpenAIClient, "close", autospec=True, side_effect=_tracked_llm_close),
+            patch.object(EmbeddingService, "close", autospec=True, side_effect=_tracked_emb_close),
+        ):
+            with TestClient(app) as lifespan_client:
+                assert main_module._chat_service is not None
+                doc_svc = documents_router.get_document_service()
+                search_svc = search_router.get_search_service()
+                rag_svc = rag_router.get_rag_service()
+                assert doc_svc.embedding_service is search_svc.embedding_service
+                assert rag_svc.vector_search_service is search_svc
+                assert rag_svc.chat_service is main_module._chat_service
+                res = lifespan_client.get("/health")
+                assert res.status_code == 200
+
+        assert llm_close_calls == 1
+        assert emb_close_calls == 1
+        assert main_module._chat_service is None
+        assert documents_router._document_service is None
+        assert search_router._search_service is None
+        assert rag_router._rag_service is None

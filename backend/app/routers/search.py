@@ -20,12 +20,21 @@ router = APIRouter(
     tags=["search"],
 )
 
-_search_service = VectorSearchService()
+_search_service: VectorSearchService | None = None
 
 
 def get_search_service() -> VectorSearchService:
     """Dependency provider for VectorSearchService."""
+    global _search_service
+    if _search_service is None:
+        _search_service = VectorSearchService()
     return _search_service
+
+
+def set_search_service(service: VectorSearchService | None) -> None:
+    """Configure or clear the application-scoped VectorSearchService."""
+    global _search_service
+    _search_service = service
 
 
 @router.post(
