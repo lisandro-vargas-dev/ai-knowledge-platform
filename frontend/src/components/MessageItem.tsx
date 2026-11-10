@@ -108,11 +108,16 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-medium text-slate-200 truncate">
-                      [Source {index + 1}] {source.document_name} (Chunk #{source.chunk_index})
+                      [Source {index + 1}] {source.document_name}
+                      {typeof source.chunk_index === 'number'
+                        ? ` (Chunk #${source.chunk_index})`
+                        : ''}
                     </span>
-                    <span className="font-mono text-indigo-400 shrink-0">
-                      {(source.similarity_score * 100).toFixed(1)}%
-                    </span>
+                    {typeof source.similarity_score === 'number' && (
+                      <span className="font-mono text-indigo-400 shrink-0">
+                        {(source.similarity_score * 100).toFixed(1)}%
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
                     {source.content}

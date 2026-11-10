@@ -342,5 +342,36 @@ describe('API Client & Error Handling', () => {
 
       expect(globalThis.fetch).not.toHaveBeenCalled();
     });
+
+    it('forwards conversation_id in body and emits X-Conversation-Id header callback', async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: done\ndata: {"finish_reason":"stop"}\n\n'));
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'X-Conversation-Id': 'conv-abc-123' }),
+        body: stream,
+      });
+
+      const receivedConvIds: string[] = [];
+      await streamRAGResponse('ws-123', 'Follow up', {
+        conversation_id: 'conv-prev-000',
+        onConversationId: (id) => receivedConvIds.push(id),
+      });
+
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        '/api/workspaces/ws-123/rag/stream',
+        expect.objectContaining({
+          body: JSON.stringify({ question: 'Follow up', conversation_id: 'conv-prev-000' }),
+        }),
+      );
+      expect(receivedConvIds).toEqual(['conv-abc-123']);
+    });
   });
 });

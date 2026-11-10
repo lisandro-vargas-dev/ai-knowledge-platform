@@ -3,6 +3,7 @@ import {
   Coins,
   Cpu,
   Database,
+  PanelLeftOpen,
   RefreshCw,
   RotateCcw,
   Settings as SettingsIcon,
@@ -22,6 +23,8 @@ interface HeaderProps {
   selectedWorkspaceId?: string;
   onSelectWorkspace?: (workspaceId: string) => void;
   isStreaming?: boolean;
+  isSidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -37,12 +40,25 @@ export const Header: React.FC<HeaderProps> = ({
   selectedWorkspaceId = '',
   onSelectWorkspace,
   isStreaming = false,
+  isSidebarOpen = true,
+  onToggleSidebar,
 }) => {
   return (
     <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-4 py-3 sticky top-0 z-20">
-      <div className="max-w-6xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-3">
+      <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-3">
         {/* Title and Scope Info */}
         <div className="flex items-center gap-3">
+          {onToggleSidebar && !isSidebarOpen && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label="Open conversations sidebar"
+              title="Open conversations sidebar"
+              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-colors"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+          )}
           <div className="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold shadow-md shadow-indigo-500/20">
             AI
           </div>
@@ -51,7 +67,7 @@ export const Header: React.FC<HeaderProps> = ({
               AI Knowledge Platform
             </h1>
             <p className="text-xs text-slate-400">
-              Milestone 8 — RAG &amp; SSE Streaming Interface
+              Milestone 9 — Conversation Persistence &amp; Multi-turn RAG
             </p>
           </div>
         </div>

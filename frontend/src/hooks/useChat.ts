@@ -5,6 +5,12 @@ import {
   listWorkspaces,
   streamRAGResponse,
 } from '../api/client';
+import {
+  deleteConversation as apiDeleteConversation,
+  getConversation as apiGetConversation,
+  listConversations as apiListConversations,
+  updateConversation as apiUpdateConversation,
+} from '../services/conversationApi';
 import type {
   ApiChatMessage,
   ChatCompletionRequest,
@@ -12,6 +18,7 @@ import type {
   UIMessage,
   WorkspaceItem,
 } from '../types/chat';
+import type { Conversation } from '../types/conversation';
 
 const DEFAULT_SETTINGS: ChatSettings = {
   systemPrompt: 'You are a helpful, accurate AI assistant.',
@@ -36,6 +43,10 @@ export function useChat() {
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [isLoadingConversations, setIsLoadingConversations] = useState<boolean>(false);
+  const [isLoadingConversation, setIsLoadingConversation] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const totalTokensUsed = useMemo(() => {
@@ -65,6 +76,20 @@ export function useChat() {
     }
   }, []);
 
+  const refreshConversations = useCallback(async (workspaceId?: string) => {
+    setIsLoadingConversations(true);
+    try {
+      const items = await apiListConversations(workspaceId || undefined);
+      if (Array.isArray(items)) {
+        setConversations(items);
+      }
+    } catch {
+      // Keep current conversation list if backend is offline or unavailable.
+    } finally {
+      setIsLoadingConversations(false);
+    }
+  }, []);
+
   const stopGeneration = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -76,6 +101,106 @@ export function useChat() {
       prev.map((msg) => (msg.isStreaming ? { ...msg, isStreaming: false } : msg)),
     );
   }, []);
+
+  const startNewChat = useCallback(() => {
+    stopGeneration();
+    setMessages([]);
+    setActiveConversationId(null);
+    setError(null);
+    setLastFailedInput(null);
+  }, [stopGeneration]);
+
+  const selectWorkspace = useCallback(
+    (workspaceId: string) => {
+      if (activeConversationId !== null) {
+        stopGeneration();
+        setMessages([]);
+        setActiveConversationId(null);
+        setError(null);
+        setLastFailedInput(null);
+      }
+      setSelectedWorkspaceId(workspaceId);
+      void refreshConversations(workspaceId || undefined);
+    },
+    [activeConversationId, stopGeneration, refreshConversations],
+  );
+
+  const loadConversation = useCallback(
+    async (conversationId: string) => {
+      stopGeneration();
+      setIsLoadingConversation(true);
+      setError(null);
+      setLastFailedInput(null);
+
+      try {
+        const detail = await apiGetConversation(conversationId);
+        setActiveConversationId(detail.id);
+        if (detail.workspace_id) {
+          setSelectedWorkspaceId(detail.workspace_id);
+        }
+        const hydratedMessages: UIMessage[] = detail.messages
+          .filter((msg) => msg.role === 'user' || msg.role === 'assistant')
+          .map((msg) => ({
+            id: msg.id,
+            role: msg.role === 'user' ? 'user' : 'assistant',
+            content: msg.content,
+            createdAt: msg.created_at,
+            sources: msg.citations && msg.citations.length > 0 ? msg.citations : undefined,
+          }));
+        setMessages(hydratedMessages);
+      } catch (err) {
+        const apiErr =
+          err instanceof ApiError
+            ? err
+            : new ApiError(0, 'Failed to load conversation', err instanceof Error ? err.message : String(err));
+        setError(apiErr);
+      } finally {
+        setIsLoadingConversation(false);
+      }
+    },
+    [stopGeneration],
+  );
+
+  const renameConversation = useCallback(
+    async (conversationId: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) {
+        return;
+      }
+      try {
+        const updated = await apiUpdateConversation(conversationId, { title: trimmed });
+        setConversations((prev) =>
+          prev.map((conv) => (conv.id === conversationId ? updated : conv)),
+        );
+      } catch (err) {
+        const apiErr =
+          err instanceof ApiError
+            ? err
+            : new ApiError(0, 'Failed to rename conversation', err instanceof Error ? err.message : String(err));
+        setError(apiErr);
+      }
+    },
+    [],
+  );
+
+  const removeConversation = useCallback(
+    async (conversationId: string) => {
+      try {
+        await apiDeleteConversation(conversationId);
+        setConversations((prev) => prev.filter((conv) => conv.id !== conversationId));
+        if (activeConversationId === conversationId) {
+          startNewChat();
+        }
+      } catch (err) {
+        const apiErr =
+          err instanceof ApiError
+            ? err
+            : new ApiError(0, 'Failed to delete conversation', err instanceof Error ? err.message : String(err));
+        setError(apiErr);
+      }
+    },
+    [activeConversationId, startNewChat],
+  );
 
   const executeCompletion = useCallback(
     async (history: UIMessage[]) => {
@@ -154,10 +279,17 @@ export function useChat() {
 
       try {
         await streamRAGResponse(workspaceId, question, {
+          conversation_id: activeConversationId ?? undefined,
           model: settings.model.trim() || undefined,
           temperature: settings.temperature,
           max_tokens: settings.maxTokens >= 1 ? settings.maxTokens : 1024,
           signal: controller.signal,
+          onConversationId: (convId) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            setActiveConversationId(convId);
+          },
           onSources: (sources) => {
             if (controller.signal.aborted) {
               return;
@@ -186,6 +318,7 @@ export function useChat() {
               ),
             );
             setLastFailedInput(null);
+            void refreshConversations(workspaceId);
           },
           onError: (errMessage) => {
             if (controller.signal.aborted) {
@@ -241,7 +374,7 @@ export function useChat() {
         setIsLoading(false);
       }
     },
-    [settings],
+    [settings, activeConversationId, refreshConversations],
   );
 
   const sendMessage = useCallback(
@@ -316,11 +449,8 @@ export function useChat() {
   ]);
 
   const clearChat = useCallback(() => {
-    stopGeneration();
-    setMessages([]);
-    setError(null);
-    setLastFailedInput(null);
-  }, [stopGeneration]);
+    startNewChat();
+  }, [startNewChat]);
 
   const dismissError = useCallback(() => {
     setError(null);
@@ -334,13 +464,22 @@ export function useChat() {
     messages,
     isLoading,
     isStreaming,
+    isLoadingConversations,
+    isLoadingConversation,
     error,
     lastFailedInput,
     settings,
     workspaces,
     selectedWorkspaceId,
-    setSelectedWorkspaceId,
+    setSelectedWorkspaceId: selectWorkspace,
     refreshWorkspaces,
+    conversations,
+    activeConversationId,
+    refreshConversations,
+    loadConversation,
+    startNewChat,
+    renameConversation,
+    removeConversation,
     totalTokensUsed,
     activeModel,
     sendMessage,

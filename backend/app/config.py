@@ -85,6 +85,19 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Conversation Memory ---
+    chat_memory_window_size: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="Maximum number of recent conversation messages included in multi-turn RAG prompts.",
+    )
+
+    @property
+    def CHAT_MEMORY_WINDOW_SIZE(self) -> int:
+        """Uppercase alias for chat_memory_window_size."""
+        return self.chat_memory_window_size
+
     @field_validator("embedding_dimensions")
     @classmethod
     def validate_embedding_dimensions(cls, value: int) -> int:

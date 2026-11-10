@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import App from '../App';
 import * as apiClient from '../api/client';
 import { ApiError } from '../api/client';
+import * as conversationApi from '../services/conversationApi';
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
@@ -16,6 +17,17 @@ vi.mock('../api/client', async (importOriginal) => {
   };
 });
 
+vi.mock('../services/conversationApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/conversationApi')>();
+  return {
+    ...actual,
+    listConversations: vi.fn(),
+    getConversation: vi.fn(),
+    updateConversation: vi.fn(),
+    deleteConversation: vi.fn(),
+  };
+});
+
 describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -25,6 +37,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
       limit: 50,
       offset: 0,
     });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
   });
 
   // -------------------------------------------------------------------------
@@ -352,6 +365,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
       limit: 50,
       offset: 0,
     });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
   });
 
   it('streams RAG tokens in real-time, renders source citations, and re-enables input on done', async () => {
@@ -462,5 +476,149 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
     });
     expect(screen.getByText('Partial streamed answer')).toBeInTheDocument();
     expect(screen.queryByTestId('error-banner')).not.toBeInTheDocument();
+  });
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistence', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-1',
+          name: 'Knowledge Base',
+          description: null,
+          created_at: '2026-11-10T00:00:00Z',
+          updated_at: '2026-11-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+  });
+
+  it('loads historical conversation with citations and starts a new chat cleanly', async () => {
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([
+      {
+        id: 'conv-persisted-1',
+        workspace_id: 'ws-1',
+        title: 'Saved Mars Thread',
+        created_at: '2026-11-10T09:00:00Z',
+        updated_at: '2026-11-10T09:05:00Z',
+      },
+    ]);
+    vi.mocked(conversationApi.getConversation).mockResolvedValueOnce({
+      id: 'conv-persisted-1',
+      workspace_id: 'ws-1',
+      title: 'Saved Mars Thread',
+      created_at: '2026-11-10T09:00:00Z',
+      updated_at: '2026-11-10T09:05:00Z',
+      messages: [
+        {
+          id: 'm1',
+          conversation_id: 'conv-persisted-1',
+          role: 'user',
+          content: 'Where is Olympus Mons?',
+          citations: null,
+          created_at: '2026-11-10T09:00:00Z',
+        },
+        {
+          id: 'm2',
+          conversation_id: 'conv-persisted-1',
+          role: 'assistant',
+          content: 'Olympus Mons is located on Mars [Source 1].',
+          citations: [
+            {
+              chunk_id: 'c-1',
+              document_id: 'd-1',
+              document_name: 'mars_atlas.pdf',
+              chunk_index: 3,
+              content: 'Olympus Mons sits in the Tharsis region of Mars.',
+              similarity_score: 0.91,
+            },
+          ],
+          created_at: '2026-11-10T09:01:00Z',
+        },
+      ],
+    });
+
+    render(<App />);
+
+    const threadBtn = await screen.findByRole('button', { name: /Saved Mars Thread/i });
+    await userEvent.click(threadBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('Where is Olympus Mons?')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Olympus Mons is located on Mars/)).toBeInTheDocument();
+    expect(screen.getByTestId('message-sources')).toBeInTheDocument();
+    expect(screen.getByText(/mars_atlas\.pdf/)).toBeInTheDocument();
+
+    // Start new chat resets active conversation & messages
+    await userEvent.click(screen.getByRole('button', { name: /new chat/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('empty-state')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Where is Olympus Mons?')).not.toBeInTheDocument();
+  });
+
+  it('tracks activeConversationId across multi-turn RAG streams and refreshes sidebar', async () => {
+    vi.mocked(conversationApi.listConversations)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 'conv-auto-1',
+          workspace_id: 'ws-1',
+          title: 'First question',
+          created_at: '2026-11-10T10:00:00Z',
+          updated_at: '2026-11-10T10:00:05Z',
+        },
+      ]);
+
+    vi.mocked(apiClient.streamRAGResponse)
+      .mockImplementationOnce(async (_wsId, _q, options) => {
+        options?.onConversationId?.('conv-auto-1');
+        options?.onToken?.('First reply.');
+        options?.onDone?.({ finish_reason: 'stop' });
+      })
+      .mockImplementationOnce(async (_wsId, _q, options) => {
+        options?.onToken?.('Second reply.');
+        options?.onDone?.({ finish_reason: 'stop' });
+      });
+
+    render(<App />);
+
+    const selector = await screen.findByLabelText(/workspace selector/i);
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Knowledge Base' })).toBeInTheDocument();
+    });
+    await userEvent.selectOptions(selector, 'ws-1');
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'First question{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('First reply.')).toBeInTheDocument();
+    });
+    expect(apiClient.streamRAGResponse).toHaveBeenNthCalledWith(
+      1,
+      'ws-1',
+      'First question',
+      expect.objectContaining({ conversation_id: undefined }),
+    );
+
+    await userEvent.type(input, 'Follow-up question{enter}');
+    await waitFor(() => {
+      expect(screen.getByText('Second reply.')).toBeInTheDocument();
+    });
+    expect(apiClient.streamRAGResponse).toHaveBeenNthCalledWith(
+      2,
+      'ws-1',
+      'Follow-up question',
+      expect.objectContaining({ conversation_id: 'conv-auto-1' }),
+    );
   });
 });

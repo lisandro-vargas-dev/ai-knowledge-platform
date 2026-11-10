@@ -72,7 +72,7 @@ async def stream_workspace_rag(
     service: RAGService = Depends(get_rag_service),
 ) -> StreamingResponse:
     """Stream grounded workspace question answering as Server-Sent Events (SSE)."""
-    sources, messages = await service.prepare_rag_context(
+    conversation_id, sources, messages, session_factory = await service.prepare_rag_stream(
         session=session,
         workspace_id=workspace_id,
         request=body,
@@ -82,7 +82,10 @@ async def stream_workspace_rag(
             sources=sources,
             messages=messages,
             request=body,
+            conversation_id=conversation_id,
+            user_prompt=body.question,
+            session_factory=session_factory,
         ),
         media_type="text/event-stream",
-        headers=SSE_HEADERS,
+        headers={**SSE_HEADERS, "X-Conversation-Id": str(conversation_id)},
     )

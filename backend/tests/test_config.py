@@ -24,6 +24,8 @@ class TestSettings:
         assert settings.openai_max_tokens == 1024
         assert settings.openai_temperature == 0.7
         assert settings.debug is False
+        assert settings.chat_memory_window_size == 10
+        assert settings.CHAT_MEMORY_WINDOW_SIZE == 10
 
     def test_env_override(self, monkeypatch) -> None:
         """Settings should pick up values from environment variables."""
@@ -34,6 +36,7 @@ class TestSettings:
         monkeypatch.setenv("OPENAI_MAX_TOKENS", "2048")
         monkeypatch.setenv("OPENAI_TEMPERATURE", "0.3")
         monkeypatch.setenv("DEBUG", "true")
+        monkeypatch.setenv("CHAT_MEMORY_WINDOW_SIZE", "25")
 
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
@@ -44,6 +47,8 @@ class TestSettings:
         assert settings.openai_max_tokens == 2048
         assert settings.openai_temperature == 0.3
         assert settings.debug is True
+        assert settings.chat_memory_window_size == 25
+        assert settings.CHAT_MEMORY_WINDOW_SIZE == 25
 
     def test_extra_vars_ignored(self, monkeypatch) -> None:
         """Unknown environment variables should be silently ignored."""

@@ -1,0 +1,286 @@
+"""Tests for RAG streaming conversation persistence and sliding-window memory."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.chat_service import ChatService
+from app.config import Settings
+from app.exceptions import LLMProviderError
+from app.main import app
+from app.routers.rag import get_rag_service
+from app.schemas.chat import ChatCompletionResponse, ChatMessage, UsageInfo
+from app.schemas.rag import RAGQueryRequest
+from app.services import conversation_service
+from app.services.rag_service import RAGService
+
+pytestmark = pytest.mark.anyio
+
+
+def _parse_sse_events(body: str) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+class TestRAGStreamingMemory:
+    """Integration tests verifying multi-turn persistence and memory windowing."""
+
+    @pytest.fixture
+    def captured_requests(self) -> list[Any]:
+        return []
+
+    @pytest.fixture
+    def mock_streaming_chat(self, captured_requests: list[Any]) -> MagicMock:
+        mock_svc = MagicMock(spec=ChatService)
+
+        async def _stream_side_effect(request) -> AsyncGenerator[str, None]:
+            captured_requests.append(request)
+            turn_num = len(captured_requests)
+            for tok in [f"Answer #{turn_num} ", "from [Source 1]."]:
+                yield tok
+
+        async def _complete_side_effect(request) -> ChatCompletionResponse:
+            captured_requests.append(request)
+            return ChatCompletionResponse(
+                message="Non-stream grounded reply [Source 1].",
+                model="mock-gpt",
+                usage=UsageInfo(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+            )
+
+        mock_svc.stream = MagicMock(side_effect=_stream_side_effect)
+        mock_svc.complete = AsyncMock(side_effect=_complete_side_effect)
+        return mock_svc
+
+    @pytest.fixture(autouse=True)
+    def override_rag(self, mock_streaming_chat: MagicMock):
+        settings = Settings(_env_file=None, chat_memory_window_size=4)  # type: ignore[call-arg]
+        rag_svc = RAGService(chat_service=mock_streaming_chat, settings=settings)
+        app.dependency_overrides[get_rag_service] = lambda: rag_svc
+        yield rag_svc
+        app.dependency_overrides.pop(get_rag_service, None)
+
+    async def _create_workspace_with_doc(self, async_client: AsyncClient) -> str:
+        ws_res = await async_client.post("/workspaces", json={"name": "Memory Mars WS"})
+        assert ws_res.status_code == 201
+        workspace_id = ws_res.json()["id"]
+
+        doc_content = (
+            "Olympus Mons is a giant shield volcano on Mars, roughly 22 km tall. "
+            "Valles Marineris is a vast canyon system stretching over 4,000 km."
+        ).encode("utf-8")
+        up_res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("mars_memory.txt", doc_content, "text/plain")},
+        )
+        assert up_res.status_code == 201
+        return workspace_id
+
+    async def test_stream_autocreates_conversation_persists_turns_citations_and_autotitle(
+        self,
+        async_client: AsyncClient,
+        captured_requests: list[Any],
+    ) -> None:
+        workspace_id = await self._create_workspace_with_doc(async_client)
+        long_q1 = "Tell me about Olympus Mons height and Valles Marineris canyon on Mars?"
+
+        # Turn 1: omit conversation_id -> auto-creates thread and auto-titles to first 40 chars
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": long_q1, "top_k": 2},
+        ) as resp1:
+            assert resp1.status_code == 200
+            conv_id = resp1.headers.get("x-conversation-id")
+            assert conv_id is not None
+            uuid.UUID(conv_id)
+            body1 = (await resp1.aread()).decode("utf-8")
+
+        events1 = _parse_sse_events(body1)
+        assert events1[0][0] == "sources"
+        assert events1[-1] == ("done", {"finish_reason": "stop"})
+        expected_sources = events1[0][1]["sources"]
+        assert len(expected_sources) >= 1
+
+        # Verify persisted conversation, auto-title, user message, and assistant message + citations
+        conv_res = await async_client.get(f"/conversations/{conv_id}")
+        assert conv_res.status_code == 200
+        conv_data = conv_res.json()
+        assert conv_data["workspace_id"] == workspace_id
+        assert conv_data["title"] == long_q1[:40]
+        assert len(conv_data["messages"]) == 2
+
+        assert conv_data["messages"][0]["role"] == "user"
+        assert conv_data["messages"][0]["content"] == long_q1
+        assert conv_data["messages"][0]["citations"] is None
+
+        assert conv_data["messages"][1]["role"] == "assistant"
+        assert conv_data["messages"][1]["content"] == "Answer #1 from [Source 1]."
+        assert conv_data["messages"][1]["citations"] == expected_sources
+
+        # Turn 2: pass conversation_id -> injects turn 1 history into LLM prompt & keeps title
+        q2 = "How long is Valles Marineris?"
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": q2, "conversation_id": conv_id, "top_k": 2},
+        ) as resp2:
+            assert resp2.status_code == 200
+            assert resp2.headers.get("x-conversation-id") == conv_id
+            _ = await resp2.aread()
+
+        assert len(captured_requests) == 2
+        turn2_msgs = captured_requests[1].messages
+        assert turn2_msgs[0].role == "system"
+        assert [(m.role, m.content) for m in turn2_msgs[1:]] == [
+            ("user", long_q1),
+            ("assistant", "Answer #1 from [Source 1]."),
+            ("user", q2),
+        ]
+
+        # Title remains fixed at turn 1 auto-title and 4 messages are persisted
+        conv_after = (await async_client.get(f"/conversations/{conv_id}")).json()
+        assert conv_after["title"] == long_q1[:40]
+        assert len(conv_after["messages"]) == 4
+
+    async def test_stream_enforces_sliding_window_memory_limit(
+        self,
+        async_client: AsyncClient,
+        db_session: AsyncSession,
+        captured_requests: list[Any],
+    ) -> None:
+        """With window_size=4, only the last 4 historical messages precede the new question."""
+        workspace_id = await self._create_workspace_with_doc(async_client)
+        conv = await conversation_service.create_conversation(
+            db_session, title="Window Test", workspace_id=uuid.UUID(workspace_id)
+        )
+        for idx in range(6):
+            role = "user" if idx % 2 == 0 else "assistant"
+            await conversation_service.save_message(
+                db_session, conv.id, role=role, content=f"History message {idx}"
+            )
+        await db_session.commit()
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Current question", "conversation_id": str(conv.id)},
+        ) as resp:
+            assert resp.status_code == 200
+            _ = await resp.aread()
+
+        sent_msgs = captured_requests[0].messages
+        assert sent_msgs[0].role == "system"
+        assert [(m.role, m.content) for m in sent_msgs[1:]] == [
+            ("user", "History message 2"),
+            ("assistant", "History message 3"),
+            ("user", "History message 4"),
+            ("assistant", "History message 5"),
+            ("user", "Current question"),
+        ]
+
+    async def test_stream_rejects_conversation_from_other_workspace(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_a = (await async_client.post("/workspaces", json={"name": "WS A"})).json()["id"]
+        ws_b = (await async_client.post("/workspaces", json={"name": "WS B"})).json()["id"]
+        conv_a = (
+            await async_client.post("/conversations", json={"workspace_id": ws_a})
+        ).json()["id"]
+
+        res = await async_client.post(
+            f"/workspaces/{ws_b}/rag/stream",
+            json={"question": "Cross workspace attempt", "conversation_id": conv_a},
+        )
+        assert res.status_code == 404
+
+    async def test_stream_error_and_disconnect_leave_no_hanging_transactions(
+        self,
+        async_client: AsyncClient,
+        mock_streaming_chat: MagicMock,
+    ) -> None:
+        workspace_id = await self._create_workspace_with_doc(async_client)
+
+        async def _failing_stream(request) -> AsyncGenerator[str, None]:
+            yield "Partial "
+            raise LLMProviderError("Provider crashed")
+
+        mock_streaming_chat.stream = MagicMock(side_effect=_failing_stream)
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Trigger error mid stream"},
+        ) as resp:
+            assert resp.status_code == 200
+            conv_id = resp.headers.get("x-conversation-id")
+            assert conv_id is not None
+            raw = (await resp.aread()).decode("utf-8")
+
+        events = _parse_sse_events(raw)
+        assert [name for name, _ in events] == ["sources", "token", "error"]
+
+        # User message persisted cleanly, failed partial assistant message NOT persisted, DB healthy
+        msgs = (await async_client.get(f"/conversations/{conv_id}/messages")).json()
+        assert len(msgs) == 1
+        assert msgs[0]["role"] == "user"
+
+        # Simulate client cancellation mid-stream
+        async def _cancelled_stream(request) -> AsyncGenerator[str, None]:
+            yield "Before cancel "
+            raise asyncio.CancelledError()
+
+        mock_streaming_chat.stream = MagicMock(side_effect=_cancelled_stream)
+        rag_svc = app.dependency_overrides[get_rag_service]()
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in rag_svc.stream_rag_events(
+                sources=[],
+                messages=[ChatMessage(role="user", content="Cancel me")],
+                request=RAGQueryRequest(question="Cancel me"),
+                conversation_id=uuid.UUID(conv_id),
+            ):
+                pass
+
+        # Verify database still responds cleanly after cancellation
+        still_ok = await async_client.get(f"/conversations/{conv_id}")
+        assert still_ok.status_code == 200
+        assert len(still_ok.json()["messages"]) == 1
+
+    async def test_non_streaming_rag_with_conversation_id_persists_turn(
+        self, async_client: AsyncClient
+    ) -> None:
+        workspace_id = await self._create_workspace_with_doc(async_client)
+        conv = (
+            await async_client.post("/conversations", json={"workspace_id": workspace_id})
+        ).json()
+        conv_id = conv["id"]
+
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "Tell me about Mars", "conversation_id": conv_id},
+        )
+        assert res.status_code == 200
+
+        detail = (await async_client.get(f"/conversations/{conv_id}")).json()
+        assert detail["title"] == "Tell me about Mars"
+        assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
+        assert len(detail["messages"][1]["citations"]) >= 1

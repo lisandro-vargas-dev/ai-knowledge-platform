@@ -27,6 +27,7 @@ from app.exceptions import (
 )
 from app.llm_client import OpenAIClient
 from app.routers import (
+    conversations_router,
     documents_router,
     rag_router,
     search_router,
@@ -120,11 +121,13 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
+    expose_headers=["X-Conversation-Id"],
 )
 app.include_router(workspaces_router)
 app.include_router(documents_router)
 app.include_router(search_router)
 app.include_router(rag_router)
+app.include_router(conversations_router)
 
 
 # ---------------------------------------------------------------------------

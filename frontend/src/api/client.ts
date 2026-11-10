@@ -257,6 +257,7 @@ export async function streamRAGResponse(
 
   const requestBody: RAGQueryRequest = {
     question,
+    conversation_id: options.conversation_id,
     top_k: options.top_k,
     score_threshold: options.score_threshold,
     model: options.model,
@@ -303,6 +304,11 @@ export async function streamRAGResponse(
 
   if (!response.body) {
     throw new ApiError(502, 'Streaming response body is unavailable.', null, true);
+  }
+
+  const conversationIdHeader = response.headers?.get?.('X-Conversation-Id');
+  if (conversationIdHeader) {
+    options.onConversationId?.(conversationIdHeader);
   }
 
   const reader = response.body.getReader();

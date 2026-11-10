@@ -5,6 +5,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { MessageList } from './components/MessageList';
 import { ErrorBanner } from './components/ErrorBanner';
 import { ChatInput } from './components/ChatInput';
+import { ConversationList } from './components/Sidebar/ConversationList';
 import { useChat } from './hooks/useChat';
 
 export default function App() {
@@ -12,12 +13,21 @@ export default function App() {
     messages,
     isLoading,
     isStreaming,
+    isLoadingConversations,
+    isLoadingConversation,
     error,
     settings,
     workspaces,
     selectedWorkspaceId,
     setSelectedWorkspaceId,
     refreshWorkspaces,
+    conversations,
+    activeConversationId,
+    refreshConversations,
+    loadConversation,
+    startNewChat,
+    renameConversation,
+    removeConversation,
     totalTokensUsed,
     activeModel,
     sendMessage,
@@ -30,6 +40,7 @@ export default function App() {
 
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
   const fetchHealthStatus = useCallback(async (): Promise<'online' | 'offline'> => {
     try {
@@ -46,8 +57,9 @@ export default function App() {
     setHealthStatus(nextStatus);
     if (nextStatus === 'online') {
       void refreshWorkspaces();
+      void refreshConversations(selectedWorkspaceId || undefined);
     }
-  }, [fetchHealthStatus, refreshWorkspaces]);
+  }, [fetchHealthStatus, refreshWorkspaces, refreshConversations, selectedWorkspaceId]);
 
   useEffect(() => {
     let active = true;
@@ -56,16 +68,17 @@ export default function App() {
         setHealthStatus(nextStatus);
         if (nextStatus === 'online') {
           void refreshWorkspaces();
+          void refreshConversations();
         }
       }
     });
     return () => {
       active = false;
     };
-  }, [fetchHealthStatus, refreshWorkspaces]);
+  }, [fetchHealthStatus, refreshWorkspaces, refreshConversations]);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
+    <div className="h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white overflow-hidden">
       <Header
         healthStatus={healthStatus}
         onRefreshHealth={performHealthCheck}
@@ -79,6 +92,8 @@ export default function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={setSelectedWorkspaceId}
         isStreaming={isStreaming}
+        isSidebarOpen={isSidebarOpen}
+        onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
       />
 
       <SettingsPanel
@@ -87,21 +102,42 @@ export default function App() {
         onUpdateSettings={updateSettings}
       />
 
-      <MessageList messages={messages} isLoading={isLoading} />
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <ConversationList
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          isLoading={isLoadingConversations}
+          isOpen={isSidebarOpen}
+          disabled={isStreaming}
+          onToggleOpen={() => setIsSidebarOpen(false)}
+          onSelectConversation={(id) => void loadConversation(id)}
+          onNewChat={startNewChat}
+          onRenameConversation={renameConversation}
+          onDeleteConversation={removeConversation}
+        />
 
-      <ErrorBanner
-        error={error}
-        onRetry={retryLastMessage}
-        onDismiss={dismissError}
-        isRetrying={isLoading}
-      />
+        <main className="flex-1 flex flex-col min-w-0 min-h-0">
+          <MessageList
+            messages={messages}
+            isLoading={isLoading}
+            isLoadingConversation={isLoadingConversation}
+          />
 
-      <ChatInput
-        onSendMessage={sendMessage}
-        isLoading={isLoading}
-        isStreaming={isStreaming}
-        onStopGeneration={stopGeneration}
-      />
+          <ErrorBanner
+            error={error}
+            onRetry={retryLastMessage}
+            onDismiss={dismissError}
+            isRetrying={isLoading}
+          />
+
+          <ChatInput
+            onSendMessage={sendMessage}
+            isLoading={isLoading}
+            isStreaming={isStreaming}
+            onStopGeneration={stopGeneration}
+          />
+        </main>
+      </div>
     </div>
   );
 }

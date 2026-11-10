@@ -6,9 +6,14 @@ import type { UIMessage } from '../types/chat';
 interface MessageListProps {
   messages: UIMessage[];
   isLoading: boolean;
+  isLoadingConversation?: boolean;
 }
 
-export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading }) => {
+export const MessageList: React.FC<MessageListProps> = ({
+  messages,
+  isLoading,
+  isLoadingConversation = false,
+}) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const hasStreamingMessage = messages.some((message) => message.isStreaming);
 
@@ -19,7 +24,15 @@ export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading })
   return (
     <div className="flex-1 overflow-y-auto px-4 py-6">
       <div className="max-w-4xl mx-auto space-y-4">
-        {messages.length === 0 ? (
+        {isLoadingConversation ? (
+          <div
+            data-testid="conversation-loading"
+            className="my-12 flex items-center justify-center gap-2 text-xs text-slate-400"
+          >
+            <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+            <span>Loading conversation history...</span>
+          </div>
+        ) : messages.length === 0 ? (
           <div
             data-testid="empty-state"
             className="my-12 text-center max-w-lg mx-auto p-6 rounded-2xl bg-slate-900/40 border border-slate-800 space-y-4"
@@ -29,7 +42,7 @@ export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading })
             </div>
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-white">
-                Direct LLM Chat Interface
+                Direct &amp; Persistent RAG Chat
               </h2>
               <p className="text-xs text-slate-400 leading-relaxed">
                 Connect and converse directly with the configured language model via our FastAPI backend.
@@ -39,9 +52,9 @@ export const MessageList: React.FC<MessageListProps> = ({ messages, isLoading })
             <div className="text-left text-xs text-slate-400 bg-slate-950/70 p-3 rounded-lg border border-slate-800/80 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <span className="font-semibold text-slate-300">Milestone 8 — Direct &amp; RAG Streaming:</span>
+                <span className="font-semibold text-slate-300">Milestone 9 — Persistent Multi-turn RAG:</span>
                 <p className="text-[11px] leading-normal text-slate-400">
-                  Use Direct Chat for ungrounded completions or select a workspace in the header to stream grounded RAG answers with real-time token deltas and source citations.
+                  Select a workspace to stream grounded RAG answers with sliding-window multi-turn memory, persisted conversation threads, and historical source citations.
                 </p>
               </div>
             </div>

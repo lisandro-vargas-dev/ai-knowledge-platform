@@ -45,6 +45,7 @@ export interface RAGSourceCitation {
 
 export interface RAGQueryRequest {
   question: string;
+  conversation_id?: string | null;
   top_k?: number;
   score_threshold?: number;
   model?: string | null;
@@ -57,12 +58,14 @@ export interface StreamDoneMeta {
 }
 
 export interface StreamRAGOptions {
+  conversation_id?: string | null;
   top_k?: number;
   score_threshold?: number;
   model?: string | null;
   temperature?: number | null;
   max_tokens?: number | null;
   signal?: AbortSignal;
+  onConversationId?: (conversationId: string) => void;
   onSources?: (sources: RAGSourceCitation[]) => void;
   onToken?: (token: string) => void;
   onDone?: (meta: StreamDoneMeta) => void;

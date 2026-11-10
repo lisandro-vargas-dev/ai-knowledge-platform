@@ -9,6 +9,13 @@ from app.schemas.chat import (
     ErrorResponse,
     UsageInfo,
 )
+from app.schemas.conversation import (
+    ChatMessageRead,
+    ConversationCreate,
+    ConversationDetailRead,
+    ConversationRead,
+    ConversationUpdate,
+)
 from app.schemas.document import (
     DocumentChunkListResponse,
     DocumentChunkResponse,
@@ -38,6 +45,11 @@ __all__ = [
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatMessage",
+    "ChatMessageRead",
+    "ConversationCreate",
+    "ConversationDetailRead",
+    "ConversationRead",
+    "ConversationUpdate",
     "DocumentChunkListResponse",
     "DocumentChunkResponse",
     "DocumentCreate",

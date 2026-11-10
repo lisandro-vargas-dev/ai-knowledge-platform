@@ -21,6 +21,10 @@ class RAGQueryRequest(BaseModel):
         max_length=4000,
         description="The user question to answer using workspace documents.",
     )
+    conversation_id: uuid.UUID | None = Field(
+        default=None,
+        description="Optional conversation UUID for persistent multi-turn memory.",
+    )
     top_k: int = Field(
         default=5,
         ge=1,
