@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from app.services.document_service import DocumentService
+from app.services.embedding_service import EmbeddingService
+from app.services.rag_service import RAGService
 from app.services.text_chunker import ChunkItem, TextChunker
 from app.services.text_extractor import (
     EmptyDocumentError,
@@ -10,13 +12,18 @@ from app.services.text_extractor import (
     TextExtractor,
     UnsupportedFileTypeError,
 )
+from app.services.vector_search_service import SearchResult, VectorSearchService
 
 __all__ = [
     "ChunkItem",
     "DocumentService",
+    "EmbeddingService",
     "EmptyDocumentError",
     "ExtractedSection",
+    "RAGService",
+    "SearchResult",
     "TextChunker",
     "TextExtractor",
     "UnsupportedFileTypeError",
+    "VectorSearchService",
 ]

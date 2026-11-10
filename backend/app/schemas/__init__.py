@@ -17,6 +17,11 @@ from app.schemas.document import (
     DocumentListResponse,
     DocumentResponse,
 )
+from app.schemas.rag import (
+    RAGQueryRequest,
+    RAGResponse,
+    RAGSourceCitation,
+)
 from app.schemas.search import (
     VectorSearchRequest,
     VectorSearchResponse,
@@ -40,6 +45,9 @@ __all__ = [
     "DocumentListResponse",
     "DocumentResponse",
     "ErrorResponse",
+    "RAGQueryRequest",
+    "RAGResponse",
+    "RAGSourceCitation",
     "UsageInfo",
     "VectorSearchRequest",
     "VectorSearchResponse",

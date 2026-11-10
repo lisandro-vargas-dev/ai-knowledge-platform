@@ -1,6 +1,6 @@
 # AI Knowledge Platform
 
-AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, PostgreSQL relational persistence with `pgvector` vector similarity search, and document ingestion with chunking (Milestone 6 — Embeddings & Vector Search).
+AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, PostgreSQL relational persistence with `pgvector` vector similarity search, document ingestion with chunking, and Retrieval-Augmented Generation (RAG) with source citations (Milestone 7 — RAG Pipeline with Sources).
 
 ## Project Overview & Current Scope
 
@@ -10,7 +10,8 @@ AI-powered knowledge platform with a FastAPI backend, React + TypeScript fronten
 - **Milestone 4 (Completed):** PostgreSQL relational persistence layer with async SQLAlchemy 2.0, Alembic database migrations, Workspace and Document domain models, cascade deletion, REST API endpoints for workspaces, and zero-cost in-memory SQLite fixtures for automated testing.
 - **Milestone 5 (Completed):** Document ingestion and recursive chunking pipeline. Supports plain text (`.txt`), Markdown (`.md`), and PDF (`.pdf`) formats. Extracts text and page metadata using `pypdf`, chunks content with configurable size (`500`) and overlap (`50`), stores `DocumentChunk` records with character and token counts, and exposes REST endpoints for document upload, retrieval, chunk inspection, and cascade deletion.
 - **Milestone 6 (Completed):** Vector embeddings and similarity search with `pgvector`. Automatically generates vector embeddings for document chunks during ingestion using `EmbeddingService` (batched OpenAI-compatible client). Persists vector data in PostgreSQL via `pgvector` with HNSW cosine distance indexing (`0003_add_vector_embeddings.py`) and a dialect-aware fallback for SQLite test environments. Provides scoped vector similarity search (`POST /workspaces/{id}/search`) with `top_k`, cosine score thresholding, and strict workspace isolation.
-- *Note:* RAG answer synthesis and source citation generation are planned for Milestone 7.
+- **Milestone 7 (Completed):** Grounded RAG pipeline with verifiable source citations (`POST /workspaces/{id}/rag`). Orchestrates query embedding, workspace-scoped vector retrieval, strict anti-hallucination prompt construction (`RAGService`), LLM answer synthesis (`ChatService`), and verified source citation attribution (`RAGSourceCitation`) with token usage telemetry.
+- *Note:* Server-Sent Events (SSE) streaming is planned for Milestone 8.
 
 ---
 
@@ -32,16 +33,19 @@ ai-knowledge-platform/
 │   │   │   └── workspace.py       # Workspace model with documents relationship
 │   │   ├── routers/               # REST API routers
 │   │   │   ├── documents.py       # Document upload, listing, chunks, and deletion
+│   │   │   ├── rag.py             # Grounded RAG endpoint (/workspaces/{id}/rag)
 │   │   │   ├── search.py          # Vector similarity search (/workspaces/{id}/search)
 │   │   │   └── workspaces.py      # CRUD endpoints for workspaces (/workspaces)
 │   │   ├── schemas/               # Typed Pydantic request/response schemas
 │   │   │   ├── chat.py            # Chat schemas & usage telemetry
 │   │   │   ├── document.py        # Document & DocumentChunk schemas
+│   │   │   ├── rag.py             # RAG query, source citation, and response schemas
 │   │   │   ├── search.py          # Vector search request and response schemas
 │   │   │   └── workspace.py       # Workspace CRUD schemas
-│   │   ├── services/              # Ingestion, embeddings, and search service layer
+│   │   ├── services/              # Ingestion, embeddings, search, and RAG service layer
 │   │   │   ├── document_service.py # Ingestion orchestration with embedding generation
 │   │   │   ├── embedding_service.py # Batched vector embeddings generation
+│   │   │   ├── rag_service.py     # Grounded prompt builder & RAG synthesis pipeline
 │   │   │   ├── text_chunker.py    # Recursive character text chunker with overlap
 │   │   │   ├── text_extractor.py  # Extractor for TXT, Markdown, and PDF
 │   │   │   └── vector_search_service.py # Workspace-scoped cosine similarity search
@@ -49,11 +53,12 @@ ai-knowledge-platform/
 │   │   ├── config.py              # Settings via pydantic-settings & DB/vector config
 │   │   ├── exceptions.py          # Custom domain LLM exception hierarchy
 │   │   ├── llm_client.py          # Decoupled OpenAI client wrapper
-│   │   └── main.py                # FastAPI app (v0.6.0), lifespan, CORS, and routers
-│   ├── tests/                     # 95 automated pytest tests (100% passing)
+│   │   └── main.py                # FastAPI app (v0.7.0), lifespan, CORS, and routers
+│   ├── tests/                     # 103 automated pytest tests (100% passing)
 │   │   ├── conftest.py            # Isolated async SQLite fixtures & mock embeddings
 │   │   ├── test_documents_api.py  # Document upload, chunking, and cascade tests
 │   │   ├── test_embedding_service.py # Unit tests for EmbeddingService & error cases
+│   │   ├── test_rag.py            # Unit & integration tests for RAG grounding & isolation
 │   │   ├── test_vector_search.py  # Vector search scoring, threshold & isolation tests
 │   │   ├── test_text_chunker.py   # Unit tests for text chunker and overlap
 │   │   ├── test_text_extractor.py # Unit tests for TXT, MD, and PDF extraction
@@ -236,6 +241,83 @@ Milestone 6 adds workspace-scoped semantic vector search using cosine similarity
   curl.exe -X POST "http://127.0.0.1:8000/workspaces/<workspace_id>/search" `
     -H "Content-Type: application/json" `
     -d "{\"query\": \"neural networks\", \"top_k\": 3, \"score_threshold\": 0.1}"
+  ```
+
+### RAG Pipeline with Source Citations
+
+Milestone 7 completes the end-to-end Retrieval-Augmented Generation pipeline with verifiable workspace-scoped citations:
+
+```text
+User Question
+   │
+   ▼
+EmbeddingService.generate_embedding()  ──► Query Vector
+   │
+   ▼
+VectorSearchService.search_similar_chunks()  ──► Top-K Workspace Chunks (pgvector)
+   │
+   ▼
+RAGService.build_grounded_prompt()
+   ├─► Context present: Strict anti-hallucination rules + [Source 1], [Source 2]...
+   └─► No context: Honest fallback instruction (no speculation)
+   │
+   ▼
+ChatService.complete()  ──► Grounded LLM Answer + Token Telemetry
+   │
+   ▼
+RAGResponse (answer, sources[], model, usage, context_found)
+```
+
+- **Endpoint:** `POST /workspaces/{workspace_id}/rag`
+- **Example Request Body:**
+  ```json
+  {
+    "question": "How does vector indexing work in PostgreSQL?",
+    "top_k": 5,
+    "score_threshold": 0.2,
+    "temperature": 0.2,
+    "max_tokens": 1024
+  }
+  ```
+- **Example Response Body (HTTP 200 OK):**
+  ```json
+  {
+    "answer": "Vector indexing in PostgreSQL uses pgvector HNSW indexes for fast cosine similarity search [Source 1].",
+    "sources": [
+      {
+        "chunk_id": "550e8400-e29b-41d4-a716-446655440000",
+        "document_id": "123e4567-e89b-12d3-a456-426614174000",
+        "document_name": "architecture_notes.md",
+        "chunk_index": 2,
+        "content": "PostgreSQL stores document embeddings via pgvector with HNSW cosine distance indexing.",
+        "similarity_score": 0.89,
+        "metadata_json": null
+      }
+    ],
+    "model": "gpt-4o-mini",
+    "usage": {
+      "prompt_tokens": 240,
+      "completion_tokens": 32,
+      "total_tokens": 272
+    },
+    "context_found": true
+  }
+  ```
+- **PowerShell Example (`Invoke-RestMethod`):**
+  ```powershell
+  $body = @{
+      question = "How does vector indexing work in PostgreSQL?"
+      top_k = 5
+      score_threshold = 0.2
+  } | ConvertTo-Json
+
+  $response = Invoke-RestMethod -Uri "http://127.0.0.1:8000/workspaces/<workspace_id>/rag" `
+      -Method Post `
+      -ContentType "application/json" `
+      -Body $body
+
+  $response.answer
+  $response.sources | Format-Table document_name, chunk_index, similarity_score
   ```
 
 ---
