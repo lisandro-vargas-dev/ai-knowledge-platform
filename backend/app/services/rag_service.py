@@ -136,7 +136,7 @@ class RAGService:
             temperature=request.temperature,
             max_tokens=request.max_tokens,
         )
-        chat_response = self.chat_service.complete(chat_request)
+        chat_response = await self.chat_service.complete(chat_request)
 
         sources = [
             RAGSourceCitation(

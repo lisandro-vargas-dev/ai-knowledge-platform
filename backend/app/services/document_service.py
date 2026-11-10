@@ -81,7 +81,9 @@ class DocumentService:
             else:
                 chunk_texts = [item.content for item in chunks]
                 try:
-                    embeddings = self.embedding_service.generate_embeddings(chunk_texts)
+                    embeddings = await self.embedding_service.generate_embeddings(
+                        chunk_texts
+                    )
                 except Exception as exc:
                     logger.error(
                         "Embedding generation failed for document '%s': %s",
@@ -90,9 +92,11 @@ class DocumentService:
                     )
                     document.status = "failed"
                     document.error_message = f"Failed to generate embeddings: {exc}"
-                    await session.flush()
-                    await session.refresh(document)
-                    return document
+                    await session.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Document chunk embedding generation failed: {exc}",
+                    ) from exc
 
                 chunk_models = [
                     DocumentChunk(
@@ -113,6 +117,9 @@ class DocumentService:
             await session.flush()
             await session.refresh(document)
             return document
+
+        except HTTPException:
+            raise
 
         except EmptyDocumentError as exc:
             document.status = "failed"

@@ -63,7 +63,7 @@ export function useChat() {
         messages: apiMessages,
         model: settings.model.trim() || undefined,
         temperature: settings.temperature,
-        max_tokens: settings.maxTokens,
+        max_tokens: settings.maxTokens >= 1 ? settings.maxTokens : 1024,
       };
 
       try {

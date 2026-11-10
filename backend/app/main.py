@@ -68,6 +68,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         settings.openai_max_retries,
     )
     yield
+    await client.close()
     _chat_service = None
     logger.info("Application shutdown complete.")
 
@@ -88,7 +89,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 app.include_router(workspaces_router)
@@ -193,7 +194,7 @@ def get_health() -> HealthResponse:
         504: {"model": ErrorResponse, "description": "Provider timeout"},
     },
 )
-def create_chat_completion(
+async def create_chat_completion(
     body: ChatCompletionRequest,
     service: ChatService = Depends(_get_chat_service),
 ) -> ChatCompletionResponse:
@@ -202,4 +203,4 @@ def create_chat_completion(
     Accepts a list of conversation messages and returns the assistant's
     response along with model identification and token usage.
     """
-    return service.complete(body)
+    return await service.complete(body)

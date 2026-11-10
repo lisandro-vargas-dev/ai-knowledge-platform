@@ -9,8 +9,11 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.exceptions import LLMTimeoutError
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.routers.documents import MAX_UPLOAD_SIZE_BYTES
+from app.services.embedding_service import EmbeddingService
 from tests.test_text_extractor import _make_sample_pdf
 
 pytestmark = pytest.mark.anyio
@@ -109,6 +112,54 @@ class TestDocumentUploadAndIngestion:
             f"/workspaces/{workspace_id}/documents/upload", files=files
         )
         assert res.status_code == 422
+
+    async def test_upload_oversized_file_rejected_with_413(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Large File WS"})
+        workspace_id = ws_res.json()["id"]
+
+        oversized_payload = b"a" * (MAX_UPLOAD_SIZE_BYTES + 1)
+        files = {"file": ("huge.txt", oversized_payload, "text/plain")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        assert res.status_code == 413
+        assert "exceeds" in res.json()["detail"].lower()
+
+    async def test_upload_embedding_failure_returns_502_and_marks_failed(
+        self,
+        async_client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Embed Fail WS"})
+        workspace_id = ws_res.json()["id"]
+
+        async def _failing_embeddings(
+            self: EmbeddingService, texts: list[str], *, model: str | None = None
+        ) -> list[list[float]]:
+            raise LLMTimeoutError("Embedding service timed out")
+
+        monkeypatch.setattr(
+            EmbeddingService, "generate_embeddings", _failing_embeddings
+        )
+
+        files = {"file": ("broken.txt", b"Valid document content.", "text/plain")}
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload", files=files
+        )
+        assert res.status_code == 502
+        assert "Document chunk embedding generation failed" in res.json()["detail"]
+
+        # Verify document persisted with failed status and error message
+        list_res = await async_client.get(f"/workspaces/{workspace_id}/documents")
+        assert list_res.status_code == 200
+        items = list_res.json()["items"]
+        assert len(items) == 1
+        assert items[0]["filename"] == "broken.txt"
+        assert items[0]["status"] == "failed"
+        assert "Embedding service timed out" in items[0]["error_message"]
 
 
 class TestDocumentRetrievalAndChunks:

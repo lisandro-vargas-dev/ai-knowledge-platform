@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import AsyncClient
@@ -91,7 +91,7 @@ class TestRAGApiEndpoint:
         """Create a mock ChatService returning verifiable completions."""
         mock_svc = MagicMock(spec=ChatService)
 
-        def _side_effect(request):
+        async def _side_effect(request):
             # Check if prompt indicates context was found or empty
             sys_message = request.messages[0].content
             if "No relevant documents or information were found" in sys_message:
@@ -106,7 +106,7 @@ class TestRAGApiEndpoint:
                 usage=UsageInfo(prompt_tokens=120, completion_tokens=22, total_tokens=142),
             )
 
-        mock_svc.complete.side_effect = _side_effect
+        mock_svc.complete = AsyncMock(side_effect=_side_effect)
         return mock_svc
 
     @pytest.fixture(autouse=True)

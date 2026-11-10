@@ -5,14 +5,17 @@ All tests use mocks — no real API calls are made.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.completion_usage import CompletionUsage
 
 from app.chat_service import ChatService
 from app.schemas import ChatCompletionRequest, ChatMessage
+
+pytestmark = pytest.mark.anyio
 
 
 # ---------------------------------------------------------------------------
@@ -77,10 +80,12 @@ def _fake_completion_no_usage(content: str = "Hi") -> ChatCompletion:
 class TestChatService:
     """Verify the service layer correctly bridges request ↔ client ↔ response."""
 
-    def test_complete_returns_response(self) -> None:
+    async def test_complete_returns_response(self) -> None:
         mock_client = MagicMock()
-        mock_client.create_chat_completion.return_value = _fake_completion(
-            content="Sure, I'll help.", model="gpt-4o-mini"
+        mock_client.create_chat_completion = AsyncMock(
+            return_value=_fake_completion(
+                content="Sure, I'll help.", model="gpt-4o-mini"
+            )
         )
 
         service = ChatService(mock_client)
@@ -88,7 +93,7 @@ class TestChatService:
             messages=[ChatMessage(role="user", content="Help me")]
         )
 
-        response = service.complete(request)
+        response = await service.complete(request)
 
         assert response.message == "Sure, I'll help."
         assert response.model == "gpt-4o-mini"
@@ -97,10 +102,10 @@ class TestChatService:
         assert response.usage.completion_tokens == 8
         assert response.usage.total_tokens == 20
 
-    def test_complete_without_usage(self) -> None:
+    async def test_complete_without_usage(self) -> None:
         mock_client = MagicMock()
-        mock_client.create_chat_completion.return_value = (
-            _fake_completion_no_usage("Short answer")
+        mock_client.create_chat_completion = AsyncMock(
+            return_value=_fake_completion_no_usage("Short answer")
         )
 
         service = ChatService(mock_client)
@@ -108,15 +113,15 @@ class TestChatService:
             messages=[ChatMessage(role="user", content="Short")]
         )
 
-        response = service.complete(request)
+        response = await service.complete(request)
 
         assert response.message == "Short answer"
         assert response.usage is None
 
-    def test_complete_forwards_overrides(self) -> None:
+    async def test_complete_forwards_overrides(self) -> None:
         mock_client = MagicMock()
-        mock_client.create_chat_completion.return_value = _fake_completion(
-            model="gpt-4o"
+        mock_client.create_chat_completion = AsyncMock(
+            return_value=_fake_completion(model="gpt-4o")
         )
 
         service = ChatService(mock_client)
@@ -127,16 +132,18 @@ class TestChatService:
             max_tokens=64,
         )
 
-        service.complete(request)
+        await service.complete(request)
 
         call_kwargs = mock_client.create_chat_completion.call_args[1]
         assert call_kwargs["model"] == "gpt-4o"
         assert call_kwargs["temperature"] == 0.1
         assert call_kwargs["max_tokens"] == 64
 
-    def test_complete_passes_messages_as_dicts(self) -> None:
+    async def test_complete_passes_messages_as_dicts(self) -> None:
         mock_client = MagicMock()
-        mock_client.create_chat_completion.return_value = _fake_completion()
+        mock_client.create_chat_completion = AsyncMock(
+            return_value=_fake_completion()
+        )
 
         service = ChatService(mock_client)
         request = ChatCompletionRequest(
@@ -146,7 +153,7 @@ class TestChatService:
             ]
         )
 
-        service.complete(request)
+        await service.complete(request)
 
         call_args = mock_client.create_chat_completion.call_args
         messages_arg = call_args[1]["messages"]

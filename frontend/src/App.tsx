@@ -25,23 +25,32 @@ export default function App() {
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  const performHealthCheck = useCallback(async () => {
-    setHealthStatus('checking');
+  const fetchHealthStatus = useCallback(async (): Promise<'online' | 'offline'> => {
     try {
       const res = await checkHealth();
-      if (res && res.status === 'ok') {
-        setHealthStatus('online');
-      } else {
-        setHealthStatus('offline');
-      }
+      return res && res.status === 'ok' ? 'online' : 'offline';
     } catch {
-      setHealthStatus('offline');
+      return 'offline';
     }
   }, []);
 
+  const performHealthCheck = useCallback(async () => {
+    setHealthStatus('checking');
+    const nextStatus = await fetchHealthStatus();
+    setHealthStatus(nextStatus);
+  }, [fetchHealthStatus]);
+
   useEffect(() => {
-    performHealthCheck();
-  }, [performHealthCheck]);
+    let active = true;
+    void fetchHealthStatus().then((nextStatus) => {
+      if (active) {
+        setHealthStatus(nextStatus);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchHealthStatus]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">

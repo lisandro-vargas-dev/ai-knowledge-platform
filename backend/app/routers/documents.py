@@ -31,6 +31,8 @@ router = APIRouter(
 )
 
 _document_service = DocumentService()
+MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
+UPLOAD_READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
 def get_document_service() -> DocumentService:
@@ -61,7 +63,27 @@ async def upload_document(
             detail="Filename must not be empty.",
         )
 
-    content = await file.read()
+    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded file exceeds the maximum allowed size of 20 MB.",
+        )
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(UPLOAD_READ_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Uploaded file exceeds the maximum allowed size of 20 MB.",
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
     document = await service.ingest_document(
         workspace_id=workspace_id,
         filename=file.filename,

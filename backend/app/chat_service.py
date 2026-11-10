@@ -27,8 +27,8 @@ class ChatService:
     def __init__(self, client: OpenAIClient) -> None:
         self._client = client
 
-    def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        """Execute a chat completion and return a structured response.
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        """Execute a chat completion asynchronously and return a structured response.
 
         Parameters
         ----------
@@ -45,7 +45,7 @@ class ChatService:
             for msg in request.messages
         ]
 
-        completion: ChatCompletion = self._client.create_chat_completion(
+        completion: ChatCompletion = await self._client.create_chat_completion(
             messages=messages,
             model=request.model,
             temperature=request.temperature,

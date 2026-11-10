@@ -24,7 +24,17 @@ dist-ssr/
 # Environment files
 .env
 .env.local
+.env.*
 !.env.example
+
+# Logs and local databases
+*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-journal
 
 # IDE / Editor files
 .vscode/

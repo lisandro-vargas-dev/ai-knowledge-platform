@@ -6,7 +6,7 @@ no real provider calls are made.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -71,6 +71,7 @@ def _test_settings() -> Settings:
 def mock_service():
     """Yield a mock ChatService injected into the app module."""
     mock_client = MagicMock(spec=OpenAIClient)
+    mock_client.create_chat_completion = AsyncMock()
     service = ChatService(mock_client)
 
     original = main_module._chat_service

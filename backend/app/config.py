@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
+
+SCHEMA_EMBEDDING_DIMENSIONS = 1536
 
 
 class Settings(BaseSettings):
@@ -74,10 +76,26 @@ class Settings(BaseSettings):
         description="Default model identifier for embeddings.",
     )
     embedding_dimensions: int = Field(
-        default=1536,
+        default=SCHEMA_EMBEDDING_DIMENSIONS,
         ge=1,
-        description="Dimensionality of generated vector embeddings.",
+        description=(
+            "Dimensionality of generated vector embeddings. Must match the "
+            "database schema dimension (1536); changing EMBEDDING_DIMENSIONS "
+            "requires a corresponding Alembic schema migration."
+        ),
     )
+
+    @field_validator("embedding_dimensions")
+    @classmethod
+    def validate_embedding_dimensions(cls, value: int) -> int:
+        """Ensure configured dimensions match the database vector column schema."""
+        if value != SCHEMA_EMBEDDING_DIMENSIONS:
+            raise ValueError(
+                f"EMBEDDING_DIMENSIONS must be {SCHEMA_EMBEDDING_DIMENSIONS} to match "
+                "the database schema. Changing EMBEDDING_DIMENSIONS requires an "
+                "Alembic schema migration."
+            )
+        return value
 
     model_config = {
         "env_file": ".env",

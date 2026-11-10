@@ -280,4 +280,48 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
     expect(screen.queryByText('Sure, I can help!')).not.toBeInTheDocument();
     expect(screen.getByText('Tokens: 0')).toBeInTheDocument();
   });
+
+  // -------------------------------------------------------------------------
+  // Test 6: Max Tokens input allows clearing while typing and falls back on blur
+  // -------------------------------------------------------------------------
+  it('allows clearing Max Tokens input while typing and applies 1024 fallback on blur', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.createChatCompletion).mockResolvedValueOnce({
+      message: 'Custom token limit response',
+      model: 'gpt-4o-mini',
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+
+    render(<App />);
+
+    await userEvent.click(screen.getByRole('button', { name: /settings/i }));
+
+    const maxTokensInput = screen.getByLabelText(/max tokens/i) as HTMLInputElement;
+    expect(maxTokensInput.value).toBe('1024');
+
+    // Clear the input — should remain empty while typing instead of snapping back to 1024
+    await userEvent.clear(maxTokensInput);
+    expect(maxTokensInput.value).toBe('');
+
+    // Type a new value and send a message
+    await userEvent.type(maxTokensInput, '2048');
+    expect(maxTokensInput.value).toBe('2048');
+
+    const chatInput = screen.getByLabelText(/chat input/i);
+    await userEvent.type(chatInput, 'Test custom tokens{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('Custom token limit response')).toBeInTheDocument();
+    });
+
+    expect(apiClient.createChatCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ max_tokens: 2048 }),
+    );
+
+    // Clear again and blur — should fall back to 1024 on blur
+    await userEvent.clear(maxTokensInput);
+    expect(maxTokensInput.value).toBe('');
+    await userEvent.tab();
+    expect(maxTokensInput.value).toBe('1024');
+  });
 });

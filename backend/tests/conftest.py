@@ -52,7 +52,9 @@ def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, reques
     import re
     import numpy as np
 
-    def mock_generate_embeddings(self: EmbeddingService, texts: list[str], *, model: str | None = None) -> list[list[float]]:
+    async def mock_generate_embeddings(
+        self: EmbeddingService, texts: list[str], *, model: str | None = None
+    ) -> list[list[float]]:
         dim = self._settings.embedding_dimensions
         results: list[list[float]] = []
         for text in texts:
@@ -69,8 +71,10 @@ def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, reques
             results.append(arr.tolist())
         return results
 
-    def mock_generate_embedding(self: EmbeddingService, text: str, *, model: str | None = None) -> list[float]:
-        return mock_generate_embeddings(self, [text], model=model)[0]
+    async def mock_generate_embedding(
+        self: EmbeddingService, text: str, *, model: str | None = None
+    ) -> list[float]:
+        return (await mock_generate_embeddings(self, [text], model=model))[0]
 
     monkeypatch.setattr(EmbeddingService, "generate_embeddings", mock_generate_embeddings)
     monkeypatch.setattr(EmbeddingService, "generate_embedding", mock_generate_embedding)

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Sliders, RotateCcw } from 'lucide-react';
 import type { ChatSettings } from '../types/chat';
 
@@ -8,16 +8,37 @@ interface SettingsPanelProps {
   onUpdateSettings: (partial: Partial<ChatSettings>) => void;
 }
 
+const DEFAULT_MAX_TOKENS = 1024;
+const MIN_MAX_TOKENS = 1;
+const MAX_MAX_TOKENS = 128000;
+
+function resolveMaxTokens(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return DEFAULT_MAX_TOKENS;
+  }
+  const parsed = Number(trimmed);
+  if (Number.isNaN(parsed) || parsed < MIN_MAX_TOKENS) {
+    return DEFAULT_MAX_TOKENS;
+  }
+  return Math.min(MAX_MAX_TOKENS, Math.trunc(parsed));
+}
+
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   isOpen,
   settings,
   onUpdateSettings,
 }) => {
+  const [maxTokensInput, setMaxTokensInput] = useState<string>(
+    String(settings.maxTokens),
+  );
+
   if (!isOpen) {
     return null;
   }
 
   const handleReset = () => {
+    setMaxTokensInput('1024');
     onUpdateSettings({
       systemPrompt: 'You are a helpful, accurate AI assistant.',
       model: '',
@@ -95,14 +116,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <input
               id="max-tokens-input"
               type="number"
-              min={1}
-              max={128000}
-              value={settings.maxTokens}
-              onChange={(e) =>
-                onUpdateSettings({
-                  maxTokens: Math.max(1, Math.min(128000, Number(e.target.value) || 1024)),
-                })
-              }
+              min={MIN_MAX_TOKENS}
+              max={MAX_MAX_TOKENS}
+              value={maxTokensInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMaxTokensInput(raw);
+                onUpdateSettings({ maxTokens: resolveMaxTokens(raw) });
+              }}
+              onBlur={() => {
+                const resolved = resolveMaxTokens(maxTokensInput);
+                setMaxTokensInput(String(resolved));
+                onUpdateSettings({ maxTokens: resolved });
+              }}
               className="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-slate-200 focus:outline-none focus:border-indigo-500 font-mono text-xs"
             />
           </div>

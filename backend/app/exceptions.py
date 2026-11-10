@@ -6,6 +6,12 @@ API layer translates into appropriate HTTP responses.
 
 from __future__ import annotations
 
+import logging
+
+import openai
+
+logger = logging.getLogger(__name__)
+
 
 class LLMError(Exception):
     """Base exception for LLM-related errors."""
@@ -33,3 +39,57 @@ class LLMProviderError(LLMError):
 
 class LLMInvalidRequestError(LLMError):
     """Raised when the provider rejects the request payload."""
+
+
+def map_openai_exception(
+    exc: Exception, *, operation: str = "provider request"
+) -> LLMError:
+    """Translate an OpenAI SDK or unexpected exception into a domain LLMError."""
+    if isinstance(exc, LLMError):
+        return exc
+    if isinstance(exc, openai.AuthenticationError):
+        logger.error("Authentication failed during %s: %s", operation, exc)
+        return LLMAuthenticationError(
+            "Invalid or missing API key.",
+            detail=str(exc),
+        )
+    if isinstance(exc, openai.RateLimitError):
+        logger.warning("Rate limit hit during %s: %s", operation, exc)
+        return LLMRateLimitError(
+            "Rate limit exceeded. Try again later.",
+            detail=str(exc),
+        )
+    if isinstance(exc, openai.APITimeoutError):
+        logger.warning("Request timed out during %s: %s", operation, exc)
+        return LLMTimeoutError(
+            "Provider request timed out.",
+            detail=str(exc),
+        )
+    if isinstance(exc, openai.BadRequestError):
+        logger.error("Invalid request during %s: %s", operation, exc)
+        return LLMInvalidRequestError(
+            "The provider rejected the request.",
+            detail=str(exc),
+        )
+    if isinstance(exc, openai.APIStatusError):
+        logger.error(
+            "Provider error during %s (status %s): %s",
+            operation,
+            exc.status_code,
+            exc,
+        )
+        return LLMProviderError(
+            f"Provider returned status {exc.status_code}.",
+            detail=str(exc),
+        )
+    if isinstance(exc, openai.APIConnectionError):
+        logger.error("Connection error during %s: %s", operation, exc)
+        return LLMProviderError(
+            "Could not connect to the provider.",
+            detail=str(exc),
+        )
+    logger.error("Unexpected error during %s: %s", operation, exc)
+    return LLMError(
+        f"Unexpected error during {operation}: {exc}",
+        detail=str(exc),
+    )

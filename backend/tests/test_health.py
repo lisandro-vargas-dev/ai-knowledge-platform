@@ -17,3 +17,19 @@ def test_cors_headers_for_allowed_origin():
     response = client.get("/health", headers={"Origin": "http://localhost:5173"})
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+def test_cors_preflight_allows_patch_and_delete():
+    """Verify CORS preflight allows PATCH and DELETE methods for workspace routes."""
+    for method in ("PATCH", "DELETE"):
+        response = client.options(
+            "/workspaces/00000000-0000-0000-0000-000000000000",
+            headers={
+                "Origin": "http://127.0.0.1:5173",
+                "Access-Control-Request-Method": method,
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+        allowed_methods = response.headers.get("access-control-allow-methods", "")
+        assert method in allowed_methods

@@ -2,7 +2,10 @@
 
 import os
 
-from app.config import Settings
+import pytest
+from pydantic import ValidationError
+
+from app.config import SCHEMA_EMBEDDING_DIMENSIONS, Settings
 
 
 class TestSettings:
@@ -47,3 +50,11 @@ class TestSettings:
         monkeypatch.setenv("TOTALLY_UNKNOWN_VAR", "whatever")
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
         assert not hasattr(settings, "totally_unknown_var")
+
+    def test_embedding_dimensions_must_match_schema(self) -> None:
+        """Settings should reject embedding_dimensions values that diverge from schema."""
+        valid = Settings(_env_file=None, embedding_dimensions=SCHEMA_EMBEDDING_DIMENSIONS)  # type: ignore[call-arg]
+        assert valid.embedding_dimensions == SCHEMA_EMBEDDING_DIMENSIONS
+
+        with pytest.raises(ValidationError, match="Alembic schema migration"):
+            Settings(_env_file=None, embedding_dimensions=768)  # type: ignore[call-arg]

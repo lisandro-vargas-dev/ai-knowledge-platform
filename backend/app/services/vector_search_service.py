@@ -65,7 +65,7 @@ class VectorSearchService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        query_vector = self.embedding_service.generate_embedding(query_text)
+        query_vector = await self.embedding_service.generate_embedding(query_text)
 
         dialect_name = session.get_bind().dialect.name
         is_postgres = dialect_name == "postgresql"

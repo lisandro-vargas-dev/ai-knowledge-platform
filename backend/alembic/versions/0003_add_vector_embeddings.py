@@ -24,14 +24,14 @@ def upgrade() -> None:
     is_postgres = bind.dialect.name == "postgresql"
 
     if is_postgres:
-        op.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+        op.execute("CREATE EXTENSION IF NOT EXISTS vector")
         op.add_column(
             "document_chunks",
             sa.Column("embedding", Vector(1536), nullable=True),
         )
         op.execute(
             "CREATE INDEX IF NOT EXISTS ix_document_chunks_embedding_hnsw "
-            "ON document_chunks USING hnsw (embedding vector_cosine_ops);"
+            "ON document_chunks USING hnsw (embedding vector_cosine_ops)"
         )
     else:
         op.add_column(
@@ -45,6 +45,6 @@ def downgrade() -> None:
     is_postgres = bind.dialect.name == "postgresql"
 
     if is_postgres:
-        op.execute("DROP INDEX IF EXISTS ix_document_chunks_embedding_hnsw;")
+        op.execute("DROP INDEX IF EXISTS ix_document_chunks_embedding_hnsw")
 
     op.drop_column("document_chunks", "embedding")
