@@ -7,8 +7,9 @@ import { ErrorBanner } from './components/ErrorBanner';
 import { ChatInput } from './components/ChatInput';
 import { ConversationList } from './components/Sidebar/ConversationList';
 import { DocumentManagerModal } from './components/Documents/DocumentManagerModal';
+import { ChunkViewerModal } from './components/Documents/ChunkViewerModal';
 import { useChat } from './hooks/useChat';
-import { useDocuments } from './hooks/useDocuments';
+import { DEFAULT_CHUNK_PAGE_SIZE, useDocuments } from './hooks/useDocuments';
 
 export default function App() {
   const {
@@ -53,6 +54,7 @@ export default function App() {
     isUploading: isUploadingDocuments,
     uploadProgress,
     deletingDocumentId,
+    deletedDocumentIds,
     error: documentsError,
     inspectedDocumentId,
     chunksData,
@@ -62,6 +64,7 @@ export default function App() {
     uploadFiles,
     removeDocument,
     inspectChunks,
+    inspectCitation,
     closeChunkViewer,
     clearError: clearDocumentsError,
     clearChunksError,
@@ -152,6 +155,8 @@ export default function App() {
             messages={messages}
             isLoading={isLoading}
             isLoadingConversation={isLoadingConversation}
+            removedDocumentIds={deletedDocumentIds}
+            onInspectCitation={(source) => inspectCitation(source.document_id)}
           />
 
           <ErrorBanner
@@ -196,6 +201,26 @@ export default function App() {
         onClearError={clearDocumentsError}
         onClearChunksError={clearChunksError}
       />
+
+      {!(isDocumentsOpen && Boolean(selectedWorkspaceId)) && (
+        <ChunkViewerModal
+          isOpen={inspectedDocumentId !== null}
+          chunksData={chunksData}
+          isLoading={isLoadingChunks}
+          error={chunksError}
+          onClose={closeChunkViewer}
+          onClearError={clearChunksError}
+          onPageChange={(nextOffset) => {
+            if (inspectedDocumentId) {
+              void inspectChunks(
+                inspectedDocumentId,
+                chunksData?.limit ?? DEFAULT_CHUNK_PAGE_SIZE,
+                nextOffset,
+              );
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

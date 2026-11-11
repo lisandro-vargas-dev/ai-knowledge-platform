@@ -819,4 +819,94 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
       expect.any(AbortSignal),
     );
   });
+
+  it('handles citation chunk inspection for both existing and deleted documents gracefully in chat view', async () => {
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([
+      {
+        id: 'conv-cit-1',
+        workspace_id: 'ws-docs-1',
+        title: 'Mixed Citations Thread',
+        created_at: '2026-11-10T10:00:00Z',
+        updated_at: '2026-11-10T10:05:00Z',
+      },
+    ]);
+    vi.mocked(conversationApi.getConversation).mockResolvedValueOnce({
+      id: 'conv-cit-1',
+      workspace_id: 'ws-docs-1',
+      title: 'Mixed Citations Thread',
+      created_at: '2026-11-10T10:00:00Z',
+      updated_at: '2026-11-10T10:05:00Z',
+      messages: [
+        {
+          id: 'msg-u1',
+          conversation_id: 'conv-cit-1',
+          role: 'user',
+          content: 'Compare old and current architecture',
+          citations: null,
+          created_at: '2026-11-10T10:00:00Z',
+        },
+        {
+          id: 'msg-a1',
+          conversation_id: 'conv-cit-1',
+          role: 'assistant',
+          content: 'See [Source 1] and [Source 2].',
+          citations: [
+            {
+              chunk_id: 'c-deleted',
+              document_id: 'doc-removed-99',
+              document_name: 'deleted_notes.txt',
+              chunk_index: 0,
+              content: 'Deleted snapshot content.',
+              similarity_score: 0.87,
+            },
+            {
+              chunk_id: 'c-live',
+              document_id: 'doc-eng-1',
+              document_name: 'architecture.md',
+              chunk_index: 0,
+              content: 'System overview chunk zero.',
+              similarity_score: 0.95,
+            },
+          ],
+          created_at: '2026-11-10T10:01:00Z',
+        },
+      ],
+    });
+
+    vi.mocked(documentApi.fetchDocumentChunks).mockRejectedValueOnce(
+      new ApiError(404, "Document 'doc-removed-99' not found.", "Document 'doc-removed-99' not found.", false),
+    );
+
+    render(<App />);
+
+    const threadBtn = await screen.findByRole('button', { name: /Mixed Citations Thread/i });
+    await userEvent.click(threadBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/deleted_notes\.txt/)).toBeInTheDocument();
+    });
+
+    const inspectDeletedBtn = screen.getByRole('button', {
+      name: /inspect chunk from deleted_notes\.txt/i,
+    });
+    await userEvent.click(inspectDeletedBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('citation-removed-notice')).toHaveTextContent(
+        'Source document has been removed from workspace',
+      );
+    });
+    expect(screen.queryByTestId('chunk-viewer-modal')).not.toBeInTheDocument();
+
+    // Inspecting existing citation opens ChunkViewerModal cleanly
+    const inspectLiveBtn = screen.getByRole('button', {
+      name: /inspect chunk from architecture\.md/i,
+    });
+    await userEvent.click(inspectLiveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('chunk-viewer-modal')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Chunks — architecture\.md/)).toBeInTheDocument();
+  });
 });

@@ -39,6 +39,13 @@ def _format_sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def estimate_tokens(text: str) -> int:
+    """Estimate token count conservatively using ~4 characters per token."""
+    if not text:
+        return 0
+    return (len(text) + 3) // 4
+
+
 def _resolve_session_factory(
     session: AsyncSession | None = None,
 ) -> async_sessionmaker[AsyncSession]:
@@ -125,6 +132,52 @@ class RAGService:
             )
         return resolved
 
+    def _prune_history_by_token_budget(
+        self,
+        history: list[dict[str, str]],
+        max_tokens: int | None = None,
+    ) -> list[dict[str, str]]:
+        """Prune oldest historical turns first so total estimated tokens fit budget."""
+        budget = (
+            self.settings.chat_memory_max_tokens
+            if max_tokens is None
+            else max_tokens
+        )
+        if budget <= 0 or not history:
+            return []
+
+        valid_entries: list[dict[str, str]] = []
+        for item in history:
+            role = item.get("role", "")
+            content = item.get("content", "")
+            if (
+                role not in {"system", "user", "assistant"}
+                or not isinstance(content, str)
+                or not content.strip()
+            ):
+                continue
+            valid_entries.append({"role": role, "content": content})
+
+        kept_reversed: list[dict[str, str]] = []
+        used_tokens = 0
+        for item in reversed(valid_entries):
+            item_tokens = estimate_tokens(item["content"])
+            if used_tokens + item_tokens > budget:
+                break
+            kept_reversed.append(item)
+            used_tokens += item_tokens
+
+        kept_reversed.reverse()
+        dropped_count = len(valid_entries) - len(kept_reversed)
+        if dropped_count > 0:
+            logger.debug(
+                "Pruned %d oldest history message(s) to stay within chat_memory_max_tokens=%d (used=%d)",
+                dropped_count,
+                budget,
+                used_tokens,
+            )
+        return kept_reversed
+
     def build_grounded_prompt(
         self,
         question: str,
@@ -137,8 +190,9 @@ class RAGService:
         relevant information was found in the workspace documents.
         If retrieved_chunks is present, provides formatted context sources and
         instructs the LLM to attribute facts referencing context passages (e.g., [Source 1]).
-        When historical turns are supplied, prepends them between the system prompt
-        and the current user question.
+        When historical turns are supplied, prunes oldest turns first to stay within
+        ``chat_memory_max_tokens`` and prepends them between the system prompt and
+        the current user question in chronological order.
         """
         if not retrieved_chunks:
             system_prompt = (
@@ -171,15 +225,10 @@ class RAGService:
 
         messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
         if history:
-            for item in history:
-                role = item.get("role", "")
-                content = item.get("content", "")
-                if (
-                    role not in {"system", "user", "assistant"}
-                    or not content
-                    or not content.strip()
-                ):
-                    continue
+            pruned_history = self._prune_history_by_token_budget(history)
+            for item in pruned_history:
+                role = item["role"]
+                content = item["content"]
                 if role == "user" and messages[-1].role == "user":
                     if messages[-1].content.strip() == content.strip():
                         continue

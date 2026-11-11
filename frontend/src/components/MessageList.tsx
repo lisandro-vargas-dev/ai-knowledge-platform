@@ -1,18 +1,24 @@
 import React, { useEffect, useRef } from 'react';
 import { Bot, Info, Loader2, Sparkles } from 'lucide-react';
 import { MessageItem } from './MessageItem';
-import type { UIMessage } from '../types/chat';
+import type { RAGSourceCitation, UIMessage } from '../types/chat';
 
 interface MessageListProps {
   messages: UIMessage[];
   isLoading: boolean;
   isLoadingConversation?: boolean;
+  removedDocumentIds?: ReadonlySet<string>;
+  onInspectCitation?: (
+    source: RAGSourceCitation,
+  ) => Promise<'found' | 'not_found' | 'aborted' | void>;
 }
 
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
   isLoading,
   isLoadingConversation = false,
+  removedDocumentIds,
+  onInspectCitation,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const hasStreamingMessage = messages.some((message) => message.isStreaming);
@@ -61,7 +67,12 @@ export const MessageList: React.FC<MessageListProps> = ({
           </div>
         ) : (
           messages.map((message) => (
-            <MessageItem key={message.id} message={message} />
+            <MessageItem
+              key={message.id}
+              message={message}
+              removedDocumentIds={removedDocumentIds}
+              onInspectCitation={onInspectCitation}
+            />
           ))
         )}
 

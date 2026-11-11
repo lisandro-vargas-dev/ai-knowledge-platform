@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 
 SCHEMA_EMBEDDING_DIMENSIONS = 1536
@@ -93,11 +93,22 @@ class Settings(BaseSettings):
         le=100,
         description="Maximum number of recent conversation messages included in multi-turn RAG prompts.",
     )
+    chat_memory_max_tokens: int = Field(
+        default=2000,
+        ge=1,
+        validation_alias=AliasChoices("chat_memory_max_tokens", "CHAT_MEMORY_MAX_TOKENS"),
+        description="Maximum estimated token budget allocated to historical conversation messages in multi-turn RAG prompts.",
+    )
 
     @property
     def CHAT_MEMORY_WINDOW_SIZE(self) -> int:
         """Uppercase alias for chat_memory_window_size."""
         return self.chat_memory_window_size
+
+    @property
+    def CHAT_MEMORY_MAX_TOKENS(self) -> int:
+        """Uppercase alias for chat_memory_max_tokens."""
+        return self.chat_memory_max_tokens
 
     # --- Hybrid Search & Reciprocal Rank Fusion ---
     hybrid_search_enabled: bool = Field(

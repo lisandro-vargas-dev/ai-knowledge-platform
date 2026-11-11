@@ -78,6 +78,7 @@ export function useDocuments(workspaceId: string) {
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
+  const [deletedDocumentIds, setDeletedDocumentIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
   const [inspectedDocumentId, setInspectedDocumentId] = useState<string | null>(null);
@@ -111,6 +112,7 @@ export function useDocuments(workspaceId: string) {
     setIsLoading(Boolean(workspaceId));
     setIsUploading(false);
     setDeletingDocumentId(null);
+    setDeletedDocumentIds(new Set());
     setError(null);
     setInspectedDocumentId(null);
     setChunksData(null);
@@ -364,6 +366,11 @@ export function useDocuments(workspaceId: string) {
         ) {
           return false;
         }
+        setDeletedDocumentIds((prev) => {
+          const next = new Set(prev);
+          next.add(documentId);
+          return next;
+        });
         if (inspectedDocumentId === documentId) {
           chunkSeqRef.current += 1;
           chunkAbortRef.current?.abort();
@@ -453,6 +460,64 @@ export function useDocuments(workspaceId: string) {
     [],
   );
 
+  const inspectCitation = useCallback(
+    async (
+      documentId: string,
+      limit = DEFAULT_CHUNK_PAGE_SIZE,
+      offset = 0,
+    ): Promise<'found' | 'not_found' | 'aborted'> => {
+      if (!documentId || deletedDocumentIds.has(documentId)) {
+        return 'not_found';
+      }
+
+      const seq = ++chunkSeqRef.current;
+      chunkAbortRef.current?.abort();
+      const controller = new AbortController();
+      chunkAbortRef.current = controller;
+
+      try {
+        const response = await apiFetchDocumentChunks(
+          documentId,
+          limit,
+          offset,
+          controller.signal,
+        );
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          seq !== chunkSeqRef.current
+        ) {
+          return 'aborted';
+        }
+        setInspectedDocumentId(documentId);
+        setChunksData(response);
+        setChunksError(null);
+        setIsLoadingChunks(false);
+        return 'found';
+      } catch (err) {
+        if (isAbortError(err, controller.signal)) {
+          return 'aborted';
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          if (isMountedRef.current) {
+            setDeletedDocumentIds((prev) => {
+              const next = new Set(prev);
+              next.add(documentId);
+              return next;
+            });
+          }
+          return 'not_found';
+        }
+        throw err;
+      } finally {
+        if (chunkAbortRef.current === controller) {
+          chunkAbortRef.current = null;
+        }
+      }
+    },
+    [deletedDocumentIds],
+  );
+
   const closeChunkViewer = useCallback(() => {
     chunkSeqRef.current += 1;
     chunkAbortRef.current?.abort();
@@ -480,6 +545,7 @@ export function useDocuments(workspaceId: string) {
     isUploading,
     uploadProgress,
     deletingDocumentId,
+    deletedDocumentIds,
     error,
     inspectedDocumentId,
     chunksData,
@@ -489,6 +555,7 @@ export function useDocuments(workspaceId: string) {
     uploadFiles,
     removeDocument,
     inspectChunks,
+    inspectCitation,
     closeChunkViewer,
     clearError,
     clearChunksError,

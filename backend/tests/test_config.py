@@ -26,6 +26,8 @@ class TestSettings:
         assert settings.debug is False
         assert settings.chat_memory_window_size == 10
         assert settings.CHAT_MEMORY_WINDOW_SIZE == 10
+        assert settings.chat_memory_max_tokens == 2000
+        assert settings.CHAT_MEMORY_MAX_TOKENS == 2000
         assert settings.hybrid_search_enabled is True
         assert settings.HYBRID_SEARCH_ENABLED is True
         assert settings.hybrid_search_default_mode == "hybrid"
@@ -47,6 +49,7 @@ class TestSettings:
         monkeypatch.setenv("OPENAI_TEMPERATURE", "0.3")
         monkeypatch.setenv("DEBUG", "true")
         monkeypatch.setenv("CHAT_MEMORY_WINDOW_SIZE", "25")
+        monkeypatch.setenv("CHAT_MEMORY_MAX_TOKENS", "3500")
         monkeypatch.setenv("HYBRID_SEARCH_ENABLED", "false")
         monkeypatch.setenv("HYBRID_SEARCH_DEFAULT_MODE", "lexical")
         monkeypatch.setenv("RRF_K", "40")
@@ -64,6 +67,8 @@ class TestSettings:
         assert settings.debug is True
         assert settings.chat_memory_window_size == 25
         assert settings.CHAT_MEMORY_WINDOW_SIZE == 25
+        assert settings.chat_memory_max_tokens == 3500
+        assert settings.CHAT_MEMORY_MAX_TOKENS == 3500
         assert settings.hybrid_search_enabled is False
         assert settings.HYBRID_SEARCH_ENABLED is False
         assert settings.hybrid_search_default_mode == "lexical"
@@ -97,3 +102,12 @@ class TestSettings:
 
         with pytest.raises(ValidationError):
             Settings(_env_file=None, hybrid_search_default_mode="fuzzy")  # type: ignore[call-arg]
+
+    def test_chat_memory_max_tokens_alias_and_bounds(self) -> None:
+        """Settings should accept CHAT_MEMORY_MAX_TOKENS alias and reject non-positive values."""
+        cfg_alias = Settings(_env_file=None, CHAT_MEMORY_MAX_TOKENS=1500)  # type: ignore[call-arg]
+        assert cfg_alias.chat_memory_max_tokens == 1500
+        assert cfg_alias.CHAT_MEMORY_MAX_TOKENS == 1500
+
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, chat_memory_max_tokens=0)  # type: ignore[call-arg]

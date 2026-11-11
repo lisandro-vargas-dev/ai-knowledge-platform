@@ -22,7 +22,7 @@ from app.routers.rag import get_rag_service
 from app.schemas.chat import ChatCompletionResponse, ChatMessage, UsageInfo
 from app.schemas.rag import RAGQueryRequest
 from app.services import conversation_service
-from app.services.rag_service import RAGService
+from app.services.rag_service import RAGService, estimate_tokens
 
 pytestmark = pytest.mark.anyio
 
@@ -522,3 +522,116 @@ class TestRAGStreamingMemory:
 
         runtime_warnings = [w for w in recorded if issubclass(w.category, RuntimeWarning)]
         assert runtime_warnings == []
+
+    async def test_build_grounded_prompt_prunes_oldest_history_beyond_token_budget(self) -> None:
+        """Oldest turns should be dropped first while preserving chronological order within chat_memory_max_tokens."""
+        settings = Settings(_env_file=None, chat_memory_max_tokens=120)  # type: ignore[call-arg]
+        rag_svc = RAGService(settings=settings)
+
+        # Each message is 200 chars -> 50 estimated tokens; 4 messages = 200 tokens (> 120 budget).
+        history = [
+            {"role": "user", "content": "1" * 200},
+            {"role": "assistant", "content": "2" * 200},
+            {"role": "user", "content": "3" * 200},
+            {"role": "assistant", "content": "4" * 200},
+        ]
+
+        messages = rag_svc.build_grounded_prompt(
+            question="Current question",
+            retrieved_chunks=[],
+            history=history,
+        )
+
+        # Only the newest 2 turns (50 + 50 = 100 tokens <= 120) fit in chronological order.
+        assert [(m.role, m.content) for m in messages[1:]] == [
+            ("user", "3" * 200),
+            ("assistant", "4" * 200),
+            ("user", "Current question"),
+        ]
+        history_tokens = sum(estimate_tokens(m.content) for m in messages[1:-1])
+        assert history_tokens <= settings.chat_memory_max_tokens
+
+    async def test_build_grounded_prompt_prunes_oversized_history_message_without_breaking_structure(
+        self,
+    ) -> None:
+        """A single oversized history turn exceeding chat_memory_max_tokens is pruned cleanly."""
+        settings = Settings(_env_file=None, chat_memory_max_tokens=100)  # type: ignore[call-arg]
+        rag_svc = RAGService(settings=settings)
+
+        # Case 1: Only oversized turn in history (> 100 tokens)
+        messages_only_huge = rag_svc.build_grounded_prompt(
+            question="Follow-up question",
+            retrieved_chunks=[],
+            history=[{"role": "user", "content": "X" * 2000}],
+        )
+        assert [m.role for m in messages_only_huge] == ["system", "user"]
+        assert messages_only_huge[1].content == "Follow-up question"
+
+        # Case 2: Old oversized turn followed by small recent turns
+        messages_old_huge = rag_svc.build_grounded_prompt(
+            question="Latest question",
+            retrieved_chunks=[],
+            history=[
+                {"role": "user", "content": "Z" * 2000},
+                {"role": "assistant", "content": "Brief answer."},
+                {"role": "user", "content": "Brief follow-up."},
+                {"role": "assistant", "content": "Brief follow-up answer."},
+            ],
+        )
+        assert [(m.role, m.content) for m in messages_old_huge[1:]] == [
+            ("assistant", "Brief answer."),
+            ("user", "Brief follow-up."),
+            ("assistant", "Brief follow-up answer."),
+            ("user", "Latest question"),
+        ]
+
+    async def test_stream_enforces_token_budget_even_within_message_window_size(
+        self,
+        async_client: AsyncClient,
+        db_session: AsyncSession,
+        mock_streaming_chat: MagicMock,
+        captured_requests: list[Any],
+    ) -> None:
+        """With a large message window, chat_memory_max_tokens still prevents prompt overflow."""
+        tight_settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            chat_memory_window_size=10,
+            chat_memory_max_tokens=100,
+        )
+        tight_rag = RAGService(chat_service=mock_streaming_chat, settings=tight_settings)
+        app.dependency_overrides[get_rag_service] = lambda: tight_rag
+
+        workspace_id = await self._create_workspace_with_doc(async_client)
+        conv = await conversation_service.create_conversation(
+            db_session, title="Token Budget WS", workspace_id=uuid.UUID(workspace_id)
+        )
+        # 4 messages of 180 chars (45 tokens each = 180 tokens total > 100 budget)
+        await conversation_service.save_message(
+            db_session, conv.id, role="user", content="A" * 180
+        )
+        await conversation_service.save_message(
+            db_session, conv.id, role="assistant", content="B" * 180
+        )
+        await conversation_service.save_message(
+            db_session, conv.id, role="user", content="C" * 180
+        )
+        await conversation_service.save_message(
+            db_session, conv.id, role="assistant", content="D" * 180
+        )
+        await db_session.commit()
+
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Newest question", "conversation_id": str(conv.id)},
+        ) as resp:
+            assert resp.status_code == 200
+            _ = await resp.aread()
+
+        sent_msgs = captured_requests[0].messages
+        assert sent_msgs[0].role == "system"
+        assert [(m.role, m.content) for m in sent_msgs[1:]] == [
+            ("user", "C" * 180),
+            ("assistant", "D" * 180),
+            ("user", "Newest question"),
+        ]
