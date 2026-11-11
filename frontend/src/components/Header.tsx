@@ -3,6 +3,7 @@ import {
   Coins,
   Cpu,
   Database,
+  FolderOpen,
   PanelLeftOpen,
   RefreshCw,
   RotateCcw,
@@ -31,6 +32,8 @@ interface HeaderProps {
   onSelectWorkspace?: (workspaceId: string) => void;
   searchMode?: SearchMode;
   onSelectSearchMode?: (mode: SearchMode) => void;
+  documentCount?: number;
+  onOpenDocuments?: () => void;
   isStreaming?: boolean;
   isSidebarOpen?: boolean;
   onToggleSidebar?: () => void;
@@ -50,6 +53,8 @@ export const Header: React.FC<HeaderProps> = ({
   onSelectWorkspace,
   searchMode = 'hybrid',
   onSelectSearchMode,
+  documentCount = 0,
+  onOpenDocuments,
   isStreaming = false,
   isSidebarOpen = true,
   onToggleSidebar,
@@ -78,7 +83,7 @@ export const Header: React.FC<HeaderProps> = ({
               AI Knowledge Platform
             </h1>
             <p className="text-xs text-slate-400">
-              Milestone 10 — Hybrid Search (BM25 + RRF) &amp; Persistent RAG
+              Milestone 11 — Document Management, Hybrid Search &amp; Persistent RAG
             </p>
           </div>
         </div>
@@ -150,6 +155,34 @@ export const Header: React.FC<HeaderProps> = ({
                 ))}
               </select>
             </div>
+          )}
+
+          {/* Workspace Document Manager Trigger */}
+          {onOpenDocuments && (
+            <button
+              type="button"
+              onClick={onOpenDocuments}
+              disabled={!selectedWorkspaceId}
+              data-testid="manage-documents-button"
+              aria-label="Manage workspace documents"
+              title={
+                selectedWorkspaceId
+                  ? 'Manage Workspace Documents'
+                  : 'Select a workspace to manage documents'
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Documents</span>
+              {selectedWorkspaceId && (
+                <span
+                  data-testid="header-document-count"
+                  className="px-1.5 py-0.2 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-800 text-[10px] font-mono"
+                >
+                  {documentCount}
+                </span>
+              )}
+            </button>
           )}
 
           {/* Search Mode Selector */}

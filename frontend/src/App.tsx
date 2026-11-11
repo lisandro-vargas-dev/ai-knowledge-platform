@@ -6,7 +6,9 @@ import { MessageList } from './components/MessageList';
 import { ErrorBanner } from './components/ErrorBanner';
 import { ChatInput } from './components/ChatInput';
 import { ConversationList } from './components/Sidebar/ConversationList';
+import { DocumentManagerModal } from './components/Documents/DocumentManagerModal';
 import { useChat } from './hooks/useChat';
+import { useDocuments } from './hooks/useDocuments';
 
 export default function App() {
   const {
@@ -43,6 +45,28 @@ export default function App() {
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isDocumentsOpen, setIsDocumentsOpen] = useState(false);
+
+  const {
+    documents,
+    isLoading: isLoadingDocuments,
+    isUploading: isUploadingDocuments,
+    uploadProgress,
+    deletingDocumentId,
+    error: documentsError,
+    inspectedDocumentId,
+    chunksData,
+    isLoadingChunks,
+    chunksError,
+    refreshDocuments,
+    uploadFiles,
+    removeDocument,
+    inspectChunks,
+    closeChunkViewer,
+    clearError: clearDocumentsError,
+  } = useDocuments(selectedWorkspaceId);
+
+  const selectedWorkspace = workspaces.find((ws) => ws.id === selectedWorkspaceId);
 
   const fetchHealthStatus = useCallback(async (): Promise<'online' | 'offline'> => {
     try {
@@ -95,6 +119,8 @@ export default function App() {
         onSelectWorkspace={setSelectedWorkspaceId}
         searchMode={searchMode}
         onSelectSearchMode={setSearchMode}
+        documentCount={documents.length}
+        onOpenDocuments={() => setIsDocumentsOpen(true)}
         isStreaming={isStreaming}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
@@ -142,6 +168,28 @@ export default function App() {
           />
         </main>
       </div>
+
+      <DocumentManagerModal
+        isOpen={isDocumentsOpen && Boolean(selectedWorkspaceId)}
+        workspaceName={selectedWorkspace?.name}
+        documents={documents}
+        isLoading={isLoadingDocuments}
+        isUploading={isUploadingDocuments}
+        uploadProgress={uploadProgress}
+        deletingDocumentId={deletingDocumentId}
+        error={documentsError}
+        inspectedDocumentId={inspectedDocumentId}
+        chunksData={chunksData}
+        isLoadingChunks={isLoadingChunks}
+        chunksError={chunksError}
+        onClose={() => setIsDocumentsOpen(false)}
+        onRefresh={() => void refreshDocuments()}
+        onUploadFiles={uploadFiles}
+        onDeleteDocument={removeDocument}
+        onInspectChunks={inspectChunks}
+        onCloseChunkViewer={closeChunkViewer}
+        onClearError={clearDocumentsError}
+      />
     </div>
   );
 }

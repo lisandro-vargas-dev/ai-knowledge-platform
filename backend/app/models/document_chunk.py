@@ -24,7 +24,7 @@ class VectorType(TypeDecorator):
     for SQLite / test environments.
     """
 
-    impl = JSON
+    impl = JSON(none_as_null=True)
     cache_ok = True
 
     def __init__(self, dim: int = 1536, **kwargs: Any) -> None:
@@ -34,7 +34,7 @@ class VectorType(TypeDecorator):
     def load_dialect_impl(self, dialect: Any) -> Any:
         if dialect.name == "postgresql":
             return dialect.type_descriptor(Vector(self.dim))
-        return dialect.type_descriptor(JSON())
+        return dialect.type_descriptor(JSON(none_as_null=True))
 
     @property
     def comparator_factory(self) -> Any:

@@ -1,8 +1,10 @@
-"""Document REST API router for workspace document ingestion and management."""
+"""Document REST API routers for workspace ingestion and chunk inspection."""
 
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
+from typing import Optional
 
 from fastapi import (
     APIRouter,
@@ -16,12 +18,15 @@ from fastapi import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
+from app.models.document import Document
 from app.schemas.document import (
     DocumentChunkListResponse,
     DocumentChunkResponse,
+    DocumentChunksResponse,
     DocumentDetailResponse,
     DocumentListResponse,
     DocumentResponse,
+    resolve_content_type,
 )
 from app.services.document_service import DocumentService
 
@@ -30,9 +35,22 @@ router = APIRouter(
     tags=["documents"],
 )
 
+document_chunks_router = APIRouter(
+    prefix="/documents",
+    tags=["documents"],
+)
+
 _document_service: DocumentService | None = None
 MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
 UPLOAD_READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+ALLOWED_MIME_TYPES_BY_EXT: dict[str, frozenset[str]] = {
+    ".pdf": frozenset({"application/pdf", "application/x-pdf", "application/octet-stream"}),
+    ".txt": frozenset({"text/plain", "application/octet-stream"}),
+    ".md": frozenset(
+        {"text/markdown", "text/x-markdown", "text/plain", "application/octet-stream"}
+    ),
+}
 
 
 def get_document_service() -> DocumentService:
@@ -49,30 +67,47 @@ def set_document_service(service: DocumentService | None) -> None:
     _document_service = service
 
 
-@router.post(
-    "/upload",
-    response_model=DocumentResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Upload and ingest a document into a workspace",
-)
-async def upload_document(
-    workspace_id: uuid.UUID,
-    file: UploadFile = File(...),
-    session: AsyncSession = Depends(get_db_session),
-    service: DocumentService = Depends(get_document_service),
+def _serialize_document(
+    document: Document,
+    *,
+    chunk_count: int = 0,
+    file_size_bytes: int = 0,
 ) -> DocumentResponse:
-    """Upload a TXT, Markdown, or PDF document.
+    """Build a DocumentResponse enriched with calculated metadata."""
+    return DocumentResponse(
+        id=document.id,
+        workspace_id=document.workspace_id,
+        filename=document.filename,
+        file_type=document.file_type,
+        content_type=resolve_content_type(document.file_type),
+        file_size_bytes=file_size_bytes,
+        chunk_count=chunk_count,
+        status=document.status,
+        error_message=document.error_message,
+        created_at=document.created_at,
+    )
 
-    Extracts text, generates chunks with overlap, and stores both the document
-    record and its chunks.
-    """
-    if not file.filename:
+
+async def _read_validated_upload(upload: UploadFile) -> tuple[str, bytes]:
+    """Validate upload filename, MIME type, and 20 MB size limit, returning bytes."""
+    if not upload.filename:
         raise HTTPException(
             status_code=422,
             detail="Filename must not be empty.",
         )
 
-    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
+    ext = Path(upload.filename).suffix.lower()
+    if ext in ALLOWED_MIME_TYPES_BY_EXT and upload.content_type:
+        normalized_mime = upload.content_type.split(";")[0].strip().lower()
+        if normalized_mime and normalized_mime not in ALLOWED_MIME_TYPES_BY_EXT[ext]:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Unsupported MIME type '{normalized_mime}' for '{upload.filename}'."
+                ),
+            )
+
+    if upload.size is not None and upload.size > MAX_UPLOAD_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="Uploaded file exceeds the maximum allowed size of 20 MB.",
@@ -81,7 +116,7 @@ async def upload_document(
     chunks: list[bytes] = []
     total_bytes = 0
     while True:
-        chunk = await file.read(UPLOAD_READ_CHUNK_SIZE)
+        chunk = await upload.read(UPLOAD_READ_CHUNK_SIZE)
         if not chunk:
             break
         total_bytes += len(chunk)
@@ -92,14 +127,63 @@ async def upload_document(
             )
         chunks.append(chunk)
 
-    content = b"".join(chunks)
-    document = await service.ingest_document(
-        workspace_id=workspace_id,
-        filename=file.filename,
-        content=content,
-        session=session,
-    )
-    return DocumentResponse.model_validate(document)
+    return upload.filename, b"".join(chunks)
+
+
+@router.post(
+    "/upload",
+    response_model=DocumentResponse | list[DocumentResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload and ingest one or more documents into a workspace",
+)
+async def upload_document(
+    workspace_id: uuid.UUID,
+    file: Optional[list[UploadFile]] = File(default=None),
+    files: Optional[list[UploadFile]] = File(default=None),
+    session: AsyncSession = Depends(get_db_session),
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentResponse | list[DocumentResponse]:
+    """Upload one or multiple TXT, Markdown, or PDF documents.
+
+    Preserves single-object response when uploading a single ``file`` field,
+    and returns a list when uploading via ``files`` or multiple ``file`` parts.
+    """
+    is_batch = files is not None
+    uploads: list[UploadFile] = []
+    if files:
+        uploads.extend(files)
+    if file:
+        uploads.extend(file)
+        if len(file) > 1:
+            is_batch = True
+
+    if not uploads:
+        raise HTTPException(
+            status_code=422,
+            detail="At least one file must be uploaded.",
+        )
+
+    responses: list[DocumentResponse] = []
+    for upload in uploads:
+        filename, content = await _read_validated_upload(upload)
+        document = await service.ingest_document(
+            workspace_id=workspace_id,
+            filename=filename,
+            content=content,
+            session=session,
+        )
+        chunk_count, _ = await service.get_document_stats(document.id, session)
+        responses.append(
+            _serialize_document(
+                document,
+                chunk_count=chunk_count,
+                file_size_bytes=len(content),
+            )
+        )
+
+    if is_batch:
+        return responses
+    return responses[0]
 
 
 @router.get(
@@ -115,14 +199,22 @@ async def list_documents(
     service: DocumentService = Depends(get_document_service),
 ) -> DocumentListResponse:
     """Retrieve all documents within the specified workspace."""
-    documents, total = await service.list_documents(
+    rows, total = await service.list_documents_with_stats(
         workspace_id=workspace_id,
         session=session,
         limit=limit,
         offset=offset,
     )
+    items = [
+        _serialize_document(
+            doc,
+            chunk_count=chunk_count,
+            file_size_bytes=file_size_bytes,
+        )
+        for doc, chunk_count, file_size_bytes in rows
+    ]
     return DocumentListResponse(
-        items=[DocumentResponse.model_validate(d) for d in documents],
+        items=items,
         total=total,
         limit=limit,
         offset=offset,
@@ -146,8 +238,13 @@ async def get_document(
         document_id=document_id,
         session=session,
     )
-    doc_dict = DocumentResponse.model_validate(document).model_dump()
-    return DocumentDetailResponse(**doc_dict, chunk_count=chunk_count)
+    _, file_size_bytes = await service.get_document_stats(document.id, session)
+    base = _serialize_document(
+        document,
+        chunk_count=chunk_count,
+        file_size_bytes=file_size_bytes,
+    ).model_dump()
+    return DocumentDetailResponse(**base)
 
 
 @router.get(
@@ -155,16 +252,16 @@ async def get_document(
     response_model=DocumentChunkListResponse,
     summary="List generated chunks for a document",
 )
-async def get_document_chunks(
+async def get_workspace_document_chunks(
     workspace_id: uuid.UUID,
     document_id: uuid.UUID,
-    limit: int = Query(default=50, ge=1, le=100, description="Items per page"),
+    limit: int = Query(default=50, ge=1, le=200, description="Items per page"),
     offset: int = Query(default=0, ge=0, description="Items to skip"),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
 ) -> DocumentChunkListResponse:
-    """Retrieve paginated text chunks belonging to a document."""
-    chunks, total = await service.get_document_chunks(
+    """Retrieve paginated text chunks belonging to a workspace document."""
+    chunks, total = await service.get_workspace_document_chunks(
         workspace_id=workspace_id,
         document_id=document_id,
         session=session,
@@ -195,4 +292,30 @@ async def delete_document(
         workspace_id=workspace_id,
         document_id=document_id,
         session=session,
+    )
+
+
+@document_chunks_router.get(
+    "/{document_id}/chunks",
+    response_model=DocumentChunksResponse,
+    summary="Inspect paginated chunks for a document",
+)
+async def inspect_document_chunks(
+    document_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=200, description="Items per page"),
+    offset: int = Query(default=0, ge=0, description="Items to skip"),
+    workspace_id: Optional[uuid.UUID] = Query(
+        default=None,
+        description="Optional workspace ownership check.",
+    ),
+    session: AsyncSession = Depends(get_db_session),
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentChunksResponse:
+    """Return paginated document chunks for inspection without embedding payloads."""
+    return await service.get_document_chunks(
+        db=session,
+        document_id=document_id,
+        limit=limit,
+        offset=offset,
+        workspace_id=workspace_id,
     )

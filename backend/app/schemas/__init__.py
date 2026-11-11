@@ -17,11 +17,14 @@ from app.schemas.conversation import (
     ConversationUpdate,
 )
 from app.schemas.document import (
+    DocumentChunkItemRead,
     DocumentChunkListResponse,
     DocumentChunkResponse,
+    DocumentChunksResponse,
     DocumentCreate,
     DocumentDetailResponse,
     DocumentListResponse,
+    DocumentRead,
     DocumentResponse,
 )
 from app.schemas.rag import (
@@ -50,11 +53,14 @@ __all__ = [
     "ConversationDetailRead",
     "ConversationRead",
     "ConversationUpdate",
+    "DocumentChunkItemRead",
     "DocumentChunkListResponse",
     "DocumentChunkResponse",
+    "DocumentChunksResponse",
     "DocumentCreate",
     "DocumentDetailResponse",
     "DocumentListResponse",
+    "DocumentRead",
     "DocumentResponse",
     "ErrorResponse",
     "RAGQueryRequest",

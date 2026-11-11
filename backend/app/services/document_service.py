@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
+from app.schemas.document import DocumentChunkItemRead, DocumentChunksResponse
 from app.services.embedding_service import EmbeddingService
 from app.services.text_chunker import TextChunker
 from app.services.text_extractor import (
@@ -147,6 +149,22 @@ class DocumentService:
         offset: int = 0,
     ) -> Tuple[List[Document], int]:
         """List documents in a workspace with pagination."""
+        rows, total = await self.list_documents_with_stats(
+            workspace_id=workspace_id,
+            session=session,
+            limit=limit,
+            offset=offset,
+        )
+        return [doc for doc, _, _ in rows], total
+
+    async def list_documents_with_stats(
+        self,
+        workspace_id: uuid.UUID,
+        session: AsyncSession,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Tuple[Document, int, int]], int]:
+        """List workspace documents along with calculated chunk counts and byte sizes."""
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -160,16 +178,34 @@ class DocumentService:
         )
         total = (await session.execute(count_query)).scalar_one()
 
+        stats_subq = (
+            select(
+                DocumentChunk.document_id.label("doc_id"),
+                func.count(DocumentChunk.id).label("chunk_count"),
+                func.coalesce(func.sum(DocumentChunk.char_count), 0).label("file_size_bytes"),
+            )
+            .group_by(DocumentChunk.document_id)
+            .subquery()
+        )
+
         query = (
-            select(Document)
+            select(
+                Document,
+                func.coalesce(stats_subq.c.chunk_count, 0).label("chunk_count"),
+                func.coalesce(stats_subq.c.file_size_bytes, 0).label("file_size_bytes"),
+            )
+            .outerjoin(stats_subq, Document.id == stats_subq.c.doc_id)
             .where(Document.workspace_id == workspace_id)
             .order_by(Document.created_at.desc())
             .limit(limit)
             .offset(offset)
         )
         result = await session.execute(query)
-        documents = list(result.scalars().all())
-        return documents, total
+        rows = [
+            (doc, int(chunk_count), int(file_size_bytes))
+            for doc, chunk_count, file_size_bytes in result.all()
+        ]
+        return rows, int(total)
 
     async def get_document(
         self,
@@ -201,9 +237,41 @@ class DocumentService:
             .where(DocumentChunk.document_id == document_id)
         )
         chunk_count = (await session.execute(chunk_count_query)).scalar_one()
-        return document, chunk_count
+        return document, int(chunk_count)
 
-    async def get_document_chunks(
+    async def get_document_stats(
+        self,
+        document_id: uuid.UUID,
+        session: AsyncSession,
+    ) -> Tuple[int, int]:
+        """Compute chunk count and extracted character byte count for a document."""
+        stats_stmt = select(
+            func.count(DocumentChunk.id),
+            func.coalesce(func.sum(DocumentChunk.char_count), 0),
+        ).where(DocumentChunk.document_id == document_id)
+        chunk_count, size_bytes = (await session.execute(stats_stmt)).one()
+        return int(chunk_count), int(size_bytes)
+
+    @staticmethod
+    def _build_document_chunks_stmt(
+        document_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any:
+        """Build paginated chunk query deferring heavy vector embedding column."""
+        return (
+            select(
+                DocumentChunk,
+                DocumentChunk.embedding.is_not(None).label("has_embedding"),
+            )
+            .options(defer(DocumentChunk.embedding))
+            .where(DocumentChunk.document_id == document_id)
+            .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+
+    async def get_workspace_document_chunks(
         self,
         workspace_id: uuid.UUID,
         document_id: uuid.UUID,
@@ -211,8 +279,7 @@ class DocumentService:
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[DocumentChunk], int]:
-        """Retrieve paginated chunks for an ingested document."""
-        # Ensure document exists in workspace
+        """Retrieve paginated chunks for an ingested workspace document."""
         await self.get_document(workspace_id, document_id, session)
 
         count_query = (
@@ -223,14 +290,66 @@ class DocumentService:
 
         query = (
             select(DocumentChunk)
+            .options(defer(DocumentChunk.embedding))
             .where(DocumentChunk.document_id == document_id)
-            .order_by(DocumentChunk.chunk_index.asc())
+            .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
             .limit(limit)
             .offset(offset)
         )
         result = await session.execute(query)
         chunks = list(result.scalars().all())
-        return chunks, total
+        return chunks, int(total)
+
+    async def get_document_chunks(
+        self,
+        db: AsyncSession,
+        document_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+        workspace_id: uuid.UUID | None = None,
+    ) -> DocumentChunksResponse:
+        """Inspect paginated document chunks without loading vector embeddings."""
+        document = await db.get(Document, document_id)
+        if document is None or (
+            workspace_id is not None and document.workspace_id != workspace_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document '{document_id}' not found.",
+            )
+
+        count_stmt = select(func.count(DocumentChunk.id)).where(
+            DocumentChunk.document_id == document_id
+        )
+        total_chunks = int((await db.execute(count_stmt)).scalar_one())
+
+        stmt = self._build_document_chunks_stmt(
+            document_id=document_id,
+            limit=limit,
+            offset=offset,
+        )
+        rows = (await db.execute(stmt)).all()
+
+        chunk_items = [
+            DocumentChunkItemRead(
+                id=chunk.id,
+                chunk_index=chunk.chunk_index,
+                content=chunk.content,
+                character_count=chunk.char_count,
+                has_embedding=bool(has_embedding),
+                created_at=chunk.created_at,
+            )
+            for chunk, has_embedding in rows
+        ]
+
+        return DocumentChunksResponse(
+            document_id=document.id,
+            filename=document.filename,
+            total_chunks=total_chunks,
+            limit=limit,
+            offset=offset,
+            chunks=chunk_items,
+        )
 
     async def delete_document(
         self,

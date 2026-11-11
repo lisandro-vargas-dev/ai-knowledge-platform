@@ -5,6 +5,7 @@ import App from '../App';
 import * as apiClient from '../api/client';
 import { ApiError } from '../api/client';
 import * as conversationApi from '../services/conversationApi';
+import * as documentApi from '../services/documentApi';
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
@@ -25,6 +26,17 @@ vi.mock('../services/conversationApi', async (importOriginal) => {
     getConversation: vi.fn(),
     updateConversation: vi.fn(),
     deleteConversation: vi.fn(),
+  };
+});
+
+vi.mock('../services/documentApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/documentApi')>();
+  return {
+    ...actual,
+    fetchWorkspaceDocuments: vi.fn().mockResolvedValue([]),
+    uploadDocuments: vi.fn().mockResolvedValue([]),
+    deleteDocument: vi.fn().mockResolvedValue(undefined),
+    fetchDocumentChunks: vi.fn(),
   };
 });
 
@@ -717,5 +729,89 @@ describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citati
     expect(badges.map((b) => b.textContent)).toEqual(['Hybrid', 'Lexical']);
     const scores = screen.getAllByTestId('source-relevance-score');
     expect(scores.map((s) => s.textContent)).toEqual(['96.2%', '64.0%']);
+  });
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & Chunk Inspector', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-docs-1',
+          name: 'Engineering Docs',
+          description: null,
+          created_at: '2026-11-10T00:00:00Z',
+          updated_at: '2026-11-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
+    vi.mocked(documentApi.fetchWorkspaceDocuments).mockResolvedValue([
+      {
+        id: 'doc-eng-1',
+        workspace_id: 'ws-docs-1',
+        filename: 'architecture.md',
+        file_type: 'md',
+        content_type: 'text/markdown',
+        file_size_bytes: 2048,
+        chunk_count: 3,
+        status: 'indexed',
+        created_at: '2026-11-10T12:00:00Z',
+      },
+    ]);
+    vi.mocked(documentApi.fetchDocumentChunks).mockResolvedValue({
+      document_id: 'doc-eng-1',
+      filename: 'architecture.md',
+      total_chunks: 3,
+      limit: 50,
+      offset: 0,
+      chunks: [
+        {
+          id: 'chunk-0',
+          chunk_index: 0,
+          content: 'System overview chunk zero.',
+          character_count: 27,
+          has_embedding: true,
+          created_at: '2026-11-10T12:00:00Z',
+        },
+      ],
+    });
+  });
+
+  it('opens DocumentManagerModal from Header with document count badge and launches ChunkViewerModal', async () => {
+    render(<App />);
+
+    const manageDocsBtn = screen.getByTestId('manage-documents-button');
+    expect(manageDocsBtn).toBeDisabled();
+
+    const selector = await screen.findByLabelText(/workspace selector/i);
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Engineering Docs' })).toBeInTheDocument();
+    });
+    await userEvent.selectOptions(selector, 'ws-docs-1');
+
+    await waitFor(() => {
+      expect(manageDocsBtn).not.toBeDisabled();
+      expect(screen.getByTestId('header-document-count')).toHaveTextContent('1');
+    });
+
+    await userEvent.click(manageDocsBtn);
+    expect(screen.getByTestId('document-manager-modal')).toBeInTheDocument();
+    expect(screen.getByText('architecture.md')).toBeInTheDocument();
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /inspect chunks for architecture\.md/i }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('chunk-viewer-modal')).toBeInTheDocument();
+    });
+    expect(screen.getByText('System overview chunk zero.')).toBeInTheDocument();
+    expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith('doc-eng-1', 50, 0);
   });
 });

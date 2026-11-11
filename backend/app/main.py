@@ -28,6 +28,7 @@ from app.exceptions import (
 from app.llm_client import OpenAIClient
 from app.routers import (
     conversations_router,
+    document_chunks_router,
     documents_router,
     rag_router,
     search_router,
@@ -133,6 +134,7 @@ app.add_middleware(
 )
 app.include_router(workspaces_router)
 app.include_router(documents_router)
+app.include_router(document_chunks_router)
 app.include_router(search_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
