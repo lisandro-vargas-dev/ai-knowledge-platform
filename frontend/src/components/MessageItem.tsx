@@ -1,7 +1,22 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Bot, Cpu, FileText, Loader2, User } from 'lucide-react';
-import type { UIMessage } from '../types/chat';
+import type { SearchMode, UIMessage } from '../types/chat';
+
+const MATCH_TYPE_BADGES: Record<SearchMode, { label: string; className: string }> = {
+  hybrid: {
+    label: 'Hybrid',
+    className: 'bg-indigo-950/80 text-indigo-300 border-indigo-700/70',
+  },
+  semantic: {
+    label: 'Semantic',
+    className: 'bg-emerald-950/80 text-emerald-300 border-emerald-700/70',
+  },
+  lexical: {
+    label: 'Lexical',
+    className: 'bg-amber-950/80 text-amber-300 border-amber-700/70',
+  },
+};
 
 interface MessageItemProps {
   message: UIMessage;
@@ -100,30 +115,60 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
               <span>Sources ({message.sources.length})</span>
             </div>
             <div className="grid grid-cols-1 gap-2">
-              {message.sources.map((source, index) => (
-                <div
-                  key={`${source.chunk_id}-${index}`}
-                  data-testid="source-citation-item"
-                  className="rounded-lg bg-slate-950/70 border border-slate-800/90 px-3 py-2 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-medium text-slate-200 truncate">
-                      [Source {index + 1}] {source.document_name}
-                      {typeof source.chunk_index === 'number'
-                        ? ` (Chunk #${source.chunk_index})`
-                        : ''}
-                    </span>
-                    {typeof source.similarity_score === 'number' && (
-                      <span className="font-mono text-indigo-400 shrink-0">
-                        {(source.similarity_score * 100).toFixed(1)}%
+              {message.sources.map((source, index) => {
+                const matchBadge = source.match_type
+                  ? MATCH_TYPE_BADGES[source.match_type]
+                  : undefined;
+                const relevanceScore =
+                  typeof source.similarity_score === 'number'
+                    ? source.similarity_score
+                    : typeof source.combined_score === 'number'
+                      ? source.combined_score
+                      : null;
+
+                return (
+                  <div
+                    key={`${source.chunk_id}-${index}`}
+                    data-testid="source-citation-item"
+                    className="rounded-lg bg-slate-950/70 border border-slate-800/90 px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-slate-200 truncate">
+                        [Source {index + 1}] {source.document_name}
+                        {typeof source.chunk_index === 'number'
+                          ? ` (Chunk #${source.chunk_index})`
+                          : ''}
                       </span>
-                    )}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {matchBadge && (
+                          <span
+                            data-testid="source-match-badge"
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${matchBadge.className}`}
+                          >
+                            {matchBadge.label}
+                          </span>
+                        )}
+                        {relevanceScore !== null && (
+                          <span
+                            data-testid="source-relevance-score"
+                            className="font-mono text-indigo-400"
+                            title={
+                              typeof source.combined_score === 'number'
+                                ? `RRF Score: ${source.combined_score.toFixed(4)}`
+                                : undefined
+                            }
+                          >
+                            {(relevanceScore * 100).toFixed(1)}%
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
+                      {source.content}
+                    </p>
                   </div>
-                  <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
-                    {source.content}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

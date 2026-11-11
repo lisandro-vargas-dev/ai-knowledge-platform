@@ -53,10 +53,12 @@ async def query_workspace_rag(
     service: RAGService = Depends(get_rag_service),
 ) -> RAGResponse:
     """Execute grounded question answering over indexed workspace documents."""
+    search_mode = body.search_mode if "search_mode" in body.model_fields_set else None
     return await service.answer_question(
         session=session,
         workspace_id=workspace_id,
         request=body,
+        search_mode=search_mode,
     )
 
 
@@ -72,10 +74,12 @@ async def stream_workspace_rag(
     service: RAGService = Depends(get_rag_service),
 ) -> StreamingResponse:
     """Stream grounded workspace question answering as Server-Sent Events (SSE)."""
+    search_mode = body.search_mode if "search_mode" in body.model_fields_set else None
     conversation_id, sources, messages, session_factory = await service.prepare_rag_stream(
         session=session,
         workspace_id=workspace_id,
         request=body,
+        search_mode=search_mode,
     )
     return StreamingResponse(
         service.stream_rag_events(

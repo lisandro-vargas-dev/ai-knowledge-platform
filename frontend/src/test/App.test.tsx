@@ -31,6 +31,7 @@ vi.mock('../services/conversationApi', async (importOriginal) => {
 describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [],
       total: 0,
@@ -350,6 +351,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
 describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -482,6 +484,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
 describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistence', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -620,5 +623,99 @@ describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistenc
       'Follow-up question',
       expect.objectContaining({ conversation_id: 'conv-auto-1' }),
     );
+  });
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citations', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-hybrid-1',
+          name: 'Hybrid Docs',
+          description: null,
+          created_at: '2026-11-10T00:00:00Z',
+          updated_at: '2026-11-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
+  });
+
+  it('persists selected search_mode in localStorage, sends it in RAG stream payload, and renders citation badges', async () => {
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _question, options) => {
+        options?.onSources?.([
+          {
+            chunk_id: 'c-hybrid',
+            document_id: 'd-hybrid',
+            document_name: 'rrf_notes.md',
+            chunk_index: 0,
+            content: 'Reciprocal Rank Fusion merges semantic and lexical rankings.',
+            similarity_score: 0.962,
+            combined_score: 0.0161,
+            match_type: 'hybrid',
+          },
+          {
+            chunk_id: 'c-lexical',
+            document_id: 'd-lexical',
+            document_name: 'error_codes.txt',
+            chunk_index: 4,
+            content: 'ERR_429_QUOTA indicates rate limiting.',
+            similarity_score: 0.64,
+            match_type: 'lexical',
+          },
+        ]);
+        options?.onToken?.('Hybrid retrieval answer.');
+        options?.onDone?.({ finish_reason: 'stop' });
+      },
+    );
+
+    const { unmount } = render(<App />);
+
+    // Defaults to Hybrid
+    const hybridBtn = screen.getByRole('button', { name: 'Hybrid' });
+    const lexicalBtn = screen.getByRole('button', { name: 'Lexical' });
+    expect(hybridBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Switch to Lexical and verify localStorage persistence across remount
+    await userEvent.click(lexicalBtn);
+    expect(lexicalBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(window.localStorage.getItem('ai_knowledge_platform_search_mode')).toBe('lexical');
+
+    unmount();
+    render(<App />);
+    expect(screen.getByRole('button', { name: 'Lexical' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Select workspace and send RAG query
+    const selector = await screen.findByLabelText(/workspace selector/i);
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Hybrid Docs' })).toBeInTheDocument();
+    });
+    await userEvent.selectOptions(selector, 'ws-hybrid-1');
+
+    const input = screen.getByLabelText(/chat input/i);
+    await userEvent.type(input, 'Explain RRF and ERR_429_QUOTA{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByText('Hybrid retrieval answer.')).toBeInTheDocument();
+    });
+
+    expect(apiClient.streamRAGResponse).toHaveBeenCalledWith(
+      'ws-hybrid-1',
+      'Explain RRF and ERR_429_QUOTA',
+      expect.objectContaining({ search_mode: 'lexical' }),
+    );
+
+    const badges = screen.getAllByTestId('source-match-badge');
+    expect(badges.map((b) => b.textContent)).toEqual(['Hybrid', 'Lexical']);
+    const scores = screen.getAllByTestId('source-relevance-score');
+    expect(scores.map((s) => s.textContent)).toEqual(['96.2%', '64.0%']);
   });
 });

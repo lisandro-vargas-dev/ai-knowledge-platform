@@ -26,6 +26,16 @@ class TestSettings:
         assert settings.debug is False
         assert settings.chat_memory_window_size == 10
         assert settings.CHAT_MEMORY_WINDOW_SIZE == 10
+        assert settings.hybrid_search_enabled is True
+        assert settings.HYBRID_SEARCH_ENABLED is True
+        assert settings.hybrid_search_default_mode == "hybrid"
+        assert settings.HYBRID_SEARCH_DEFAULT_MODE == "hybrid"
+        assert settings.rrf_k == 60
+        assert settings.RRF_K == 60
+        assert settings.dense_weight == 0.7
+        assert settings.DENSE_WEIGHT == 0.7
+        assert settings.lexical_weight == 0.3
+        assert settings.LEXICAL_WEIGHT == 0.3
 
     def test_env_override(self, monkeypatch) -> None:
         """Settings should pick up values from environment variables."""
@@ -37,6 +47,11 @@ class TestSettings:
         monkeypatch.setenv("OPENAI_TEMPERATURE", "0.3")
         monkeypatch.setenv("DEBUG", "true")
         monkeypatch.setenv("CHAT_MEMORY_WINDOW_SIZE", "25")
+        monkeypatch.setenv("HYBRID_SEARCH_ENABLED", "false")
+        monkeypatch.setenv("HYBRID_SEARCH_DEFAULT_MODE", "lexical")
+        monkeypatch.setenv("RRF_K", "40")
+        monkeypatch.setenv("DENSE_WEIGHT", "0.6")
+        monkeypatch.setenv("LEXICAL_WEIGHT", "0.4")
 
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
@@ -49,6 +64,16 @@ class TestSettings:
         assert settings.debug is True
         assert settings.chat_memory_window_size == 25
         assert settings.CHAT_MEMORY_WINDOW_SIZE == 25
+        assert settings.hybrid_search_enabled is False
+        assert settings.HYBRID_SEARCH_ENABLED is False
+        assert settings.hybrid_search_default_mode == "lexical"
+        assert settings.HYBRID_SEARCH_DEFAULT_MODE == "lexical"
+        assert settings.rrf_k == 40
+        assert settings.RRF_K == 40
+        assert settings.dense_weight == 0.6
+        assert settings.DENSE_WEIGHT == 0.6
+        assert settings.lexical_weight == 0.4
+        assert settings.LEXICAL_WEIGHT == 0.4
 
     def test_extra_vars_ignored(self, monkeypatch) -> None:
         """Unknown environment variables should be silently ignored."""
@@ -63,3 +88,12 @@ class TestSettings:
 
         with pytest.raises(ValidationError, match="Alembic schema migration"):
             Settings(_env_file=None, embedding_dimensions=768)  # type: ignore[call-arg]
+
+    def test_hybrid_search_default_mode_validation(self) -> None:
+        """Settings should reject unsupported hybrid_search_default_mode values."""
+        for valid_mode in ("hybrid", "semantic", "lexical"):
+            cfg = Settings(_env_file=None, hybrid_search_default_mode=valid_mode)  # type: ignore[call-arg]
+            assert cfg.hybrid_search_default_mode == valid_mode
+
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, hybrid_search_default_mode="fuzzy")  # type: ignore[call-arg]

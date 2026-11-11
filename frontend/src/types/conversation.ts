@@ -1,4 +1,6 @@
-import type { RAGSourceCitation } from './chat';
+import type { Citation, RAGSourceCitation, SearchMode } from './chat';
+
+export type { Citation, SearchMode };
 
 export interface Conversation {
   id: string;
@@ -28,4 +30,10 @@ export interface CreateConversationPayload {
 
 export interface UpdateConversationPayload {
   title?: string;
+}
+
+export interface ConversationRAGQueryParams {
+  question: string;
+  conversation_id?: string | null;
+  search_mode?: SearchMode;
 }

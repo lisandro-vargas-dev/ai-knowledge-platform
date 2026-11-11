@@ -12,6 +12,7 @@ import pytest
 from httpx import AsyncClient
 
 from app.chat_service import ChatService
+from app.config import Settings
 from app.exceptions import LLMProviderError
 from app.main import app
 from app.routers.rag import get_rag_service
@@ -279,6 +280,88 @@ class TestRAGApiEndpoint:
         )
         assert res_thresh.status_code == 422
 
+        # Invalid search_mode
+        res_mode = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "Hello?", "search_mode": "invalid_mode"},
+        )
+        assert res_mode.status_code == 422
+
+    async def test_rag_search_modes_and_citation_metadata(
+        self, async_client: AsyncClient
+    ) -> None:
+        """Verify RAG endpoint supports hybrid, semantic, and lexical modes with citation metadata."""
+        ws_res = await async_client.post("/workspaces", json={"name": "RAG Modes WS"})
+        workspace_id = ws_res.json()["id"]
+
+        doc_content = (
+            "Olympus Mons on Mars is the tallest planetary volcano in the Solar System."
+        ).encode("utf-8")
+        await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("mars_modes.txt", doc_content, "text/plain")},
+        )
+
+        # Hybrid mode
+        hybrid_res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "tallest volcano on Mars", "search_mode": "hybrid"},
+        )
+        assert hybrid_res.status_code == 200
+        hybrid_source = hybrid_res.json()["sources"][0]
+        assert hybrid_source["match_type"] == "hybrid"
+        assert hybrid_source["combined_score"] > 0.0
+        assert hybrid_source["dense_rank"] == 1
+        assert hybrid_source["lexical_rank"] == 1
+
+        # Semantic mode
+        sem_res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "tallest volcano on Mars", "search_mode": "semantic"},
+        )
+        assert sem_res.status_code == 200
+        sem_source = sem_res.json()["sources"][0]
+        assert sem_source["match_type"] == "semantic"
+        assert sem_source["dense_rank"] == 1
+        assert sem_source["lexical_rank"] is None
+
+        # Lexical mode
+        lex_res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "Olympus", "search_mode": "lexical"},
+        )
+        assert lex_res.status_code == 200
+        lex_source = lex_res.json()["sources"][0]
+        assert lex_source["match_type"] == "lexical"
+        assert lex_source["lexical_rank"] == 1
+        assert lex_source["dense_rank"] is None
+
+    async def test_rag_defaults_to_configured_search_mode_when_omitted(
+        self,
+        async_client: AsyncClient,
+        mock_chat_service: MagicMock,
+    ) -> None:
+        """When search_mode is omitted in the request, Settings.hybrid_search_default_mode applies."""
+        custom_settings = Settings(_env_file=None, hybrid_search_default_mode="lexical")  # type: ignore[call-arg]
+        custom_rag = RAGService(chat_service=mock_chat_service, settings=custom_settings)
+        app.dependency_overrides[get_rag_service] = lambda: custom_rag
+
+        ws_res = await async_client.post("/workspaces", json={"name": "Default Mode WS"})
+        workspace_id = ws_res.json()["id"]
+        await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("doc.txt", b"Unique lexical token OLYMPUS_MONS_99.", "text/plain")},
+        )
+
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag",
+            json={"question": "OLYMPUS_MONS_99"},
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["context_found"] is True
+        assert data["sources"][0]["match_type"] == "lexical"
+
 
 # ---------------------------------------------------------------------------
 # Integration tests for POST /workspaces/{workspace_id}/rag/stream (Milestone 8)
@@ -478,3 +561,44 @@ class TestRAGStreamingEndpoint:
         events = _parse_sse_events("".join(frames))
         assert events[0][0] == "sources"
         assert events[-1] == ("done", {"finish_reason": "stop"})
+
+    async def test_rag_stream_forwards_search_mode_and_validates_invalid_mode(
+        self, async_client: AsyncClient
+    ) -> None:
+        """Verify SSE stream emits match_type/combined_score metadata and rejects invalid search_mode."""
+        ws_res = await async_client.post("/workspaces", json={"name": "Stream Search Mode WS"})
+        workspace_id = ws_res.json()["id"]
+
+        await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={
+                "file": (
+                    "mars_modes_stream.txt",
+                    b"Olympus Mons volcano reaches 22 km height on Mars.",
+                    "text/plain",
+                )
+            },
+        )
+
+        # Invalid search_mode returns 422
+        invalid_res = await async_client.post(
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Olympus Mons", "search_mode": "unsupported"},
+        )
+        assert invalid_res.status_code == 422
+
+        # Hybrid stream
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": "Olympus Mons volcano", "search_mode": "hybrid"},
+        ) as response:
+            assert response.status_code == 200
+            raw_body = (await response.aread()).decode("utf-8")
+
+        events = _parse_sse_events(raw_body)
+        assert events[0][0] == "sources"
+        streamed_source = events[0][1]["sources"][0]
+        assert streamed_source["match_type"] == "hybrid"
+        assert streamed_source["combined_score"] > 0.0
+        assert 0.0 < streamed_source["similarity_score"] <= 1.0

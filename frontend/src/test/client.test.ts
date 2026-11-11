@@ -373,5 +373,37 @@ describe('API Client & Error Handling', () => {
       );
       expect(receivedConvIds).toEqual(['conv-abc-123']);
     });
+
+    it('forwards search_mode in streamRAGResponse request payload when provided', async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: done\ndata: {"finish_reason":"stop"}\n\n'));
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      await streamRAGResponse('ws-123', 'BM25 exact term lookup', {
+        search_mode: 'lexical',
+        top_k: 5,
+      });
+
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        '/api/workspaces/ws-123/rag/stream',
+        expect.objectContaining({
+          body: JSON.stringify({
+            question: 'BM25 exact term lookup',
+            top_k: 5,
+            search_mode: 'lexical',
+          }),
+        }),
+      );
+    });
   });
 });

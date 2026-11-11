@@ -284,3 +284,50 @@ class TestRAGStreamingMemory:
         assert detail["title"] == "Tell me about Mars"
         assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
         assert len(detail["messages"][1]["citations"]) >= 1
+
+    async def test_stream_persists_search_mode_citation_metadata_across_turns(
+        self, async_client: AsyncClient
+    ) -> None:
+        workspace_id = await self._create_workspace_with_doc(async_client)
+
+        # Turn 1: hybrid mode
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={
+                "question": "How tall is Olympus Mons?",
+                "search_mode": "hybrid",
+                "top_k": 2,
+            },
+        ) as resp1:
+            assert resp1.status_code == 200
+            conv_id = resp1.headers.get("x-conversation-id")
+            assert conv_id is not None
+            body1 = (await resp1.aread()).decode("utf-8")
+
+        events1 = _parse_sse_events(body1)
+        assert events1[0][1]["sources"][0]["match_type"] == "hybrid"
+        assert events1[0][1]["sources"][0]["combined_score"] > 0.0
+
+        # Turn 2: lexical mode on same conversation
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={
+                "question": "Valles Marineris canyon",
+                "conversation_id": conv_id,
+                "search_mode": "lexical",
+                "top_k": 2,
+            },
+        ) as resp2:
+            assert resp2.status_code == 200
+            body2 = (await resp2.aread()).decode("utf-8")
+
+        events2 = _parse_sse_events(body2)
+        assert events2[0][1]["sources"][0]["match_type"] == "lexical"
+
+        conv_detail = (await async_client.get(f"/conversations/{conv_id}")).json()
+        assistant_msgs = [m for m in conv_detail["messages"] if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 2
+        assert assistant_msgs[0]["citations"][0]["match_type"] == "hybrid"
+        assert assistant_msgs[1]["citations"][0]["match_type"] == "lexical"

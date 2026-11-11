@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -26,7 +26,11 @@ class VectorSearchRequest(BaseModel):
         default=0.0,
         ge=0.0,
         le=1.0,
-        description="Minimum cosine similarity score required for matching chunks.",
+        description="Minimum similarity/relevance score required for matching chunks.",
+    )
+    search_mode: Literal["hybrid", "semantic", "lexical"] = Field(
+        default="hybrid",
+        description="Retrieval strategy: 'hybrid' (dense + BM25 RRF), 'semantic', or 'lexical'.",
     )
 
 
@@ -51,11 +55,35 @@ class VectorSearchResultItem(BaseModel):
     )
     similarity_score: float = Field(
         ...,
-        description="Cosine similarity score (0.0 to 1.0).",
+        description="Normalized relevance or cosine similarity score (0.0 to 1.0).",
     )
     chunk_index: int = Field(
         ...,
         description="Positional index of the chunk in the document.",
+    )
+    match_type: Optional[Literal["hybrid", "semantic", "lexical"]] = Field(
+        default=None,
+        description="Retrieval match type indicating which pass(es) matched the chunk.",
+    )
+    combined_score: Optional[float] = Field(
+        default=None,
+        description="Combined RRF or retrieval ranking score.",
+    )
+    dense_score: Optional[float] = Field(
+        default=None,
+        description="Raw dense vector similarity score when matched semantically.",
+    )
+    lexical_score: Optional[float] = Field(
+        default=None,
+        description="Raw BM25 score when matched lexically.",
+    )
+    dense_rank: Optional[int] = Field(
+        default=None,
+        description="1-based rank in the dense retrieval list, if present.",
+    )
+    lexical_rank: Optional[int] = Field(
+        default=None,
+        description="1-based rank in the lexical BM25 retrieval list, if present.",
     )
     metadata_json: Optional[dict[str, Any]] = Field(
         default=None,
@@ -73,6 +101,10 @@ class VectorSearchResponse(BaseModel):
     query: str = Field(
         ...,
         description="Original query text searched.",
+    )
+    search_mode: Literal["hybrid", "semantic", "lexical"] = Field(
+        default="hybrid",
+        description="Search mode executed for this response.",
     )
     results: list[VectorSearchResultItem] = Field(
         default_factory=list,

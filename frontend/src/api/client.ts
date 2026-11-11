@@ -260,6 +260,7 @@ export async function streamRAGResponse(
     conversation_id: options.conversation_id,
     top_k: options.top_k,
     score_threshold: options.score_threshold,
+    search_mode: options.search_mode,
     model: options.model,
     temperature: options.temperature,
     max_tokens: options.max_tokens,

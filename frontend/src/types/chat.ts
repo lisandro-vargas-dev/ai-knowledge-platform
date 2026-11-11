@@ -1,5 +1,7 @@
 export type MessageRole = 'system' | 'user' | 'assistant';
 
+export type SearchMode = 'hybrid' | 'semantic' | 'lexical';
+
 export interface ApiChatMessage {
   role: MessageRole;
   content: string;
@@ -40,14 +42,23 @@ export interface RAGSourceCitation {
   chunk_index: number;
   content: string;
   similarity_score: number;
+  match_type?: SearchMode;
+  combined_score?: number;
+  dense_score?: number | null;
+  lexical_score?: number | null;
+  dense_rank?: number | null;
+  lexical_rank?: number | null;
   metadata_json?: Record<string, unknown> | null;
 }
+
+export type Citation = RAGSourceCitation;
 
 export interface RAGQueryRequest {
   question: string;
   conversation_id?: string | null;
   top_k?: number;
   score_threshold?: number;
+  search_mode?: SearchMode;
   model?: string | null;
   temperature?: number | null;
   max_tokens?: number | null;
@@ -61,6 +72,7 @@ export interface StreamRAGOptions {
   conversation_id?: string | null;
   top_k?: number;
   score_threshold?: number;
+  search_mode?: SearchMode;
   model?: string | null;
   temperature?: number | null;
   max_tokens?: number | null;

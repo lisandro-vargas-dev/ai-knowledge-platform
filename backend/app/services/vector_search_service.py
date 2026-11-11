@@ -31,6 +31,12 @@ class SearchResult:
     similarity_score: float
     chunk_index: int
     metadata_json: Optional[dict[str, Any]] = None
+    match_type: Optional[str] = None
+    combined_score: Optional[float] = None
+    dense_score: Optional[float] = None
+    lexical_score: Optional[float] = None
+    dense_rank: Optional[int] = None
+    lexical_rank: Optional[int] = None
 
 
 class VectorSearchService:
@@ -41,6 +47,23 @@ class VectorSearchService:
         embedding_service: Optional[EmbeddingService] = None,
     ) -> None:
         self.embedding_service = embedding_service or EmbeddingService()
+
+    async def similarity_search(
+        self,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        query_text: str,
+        top_k: int = 5,
+        score_threshold: float = 0.0,
+    ) -> list[SearchResult]:
+        """Alias for search_similar_chunks executing scoped vector similarity search."""
+        return await self.search_similar_chunks(
+            session=session,
+            workspace_id=workspace_id,
+            query_text=query_text,
+            top_k=top_k,
+            score_threshold=score_threshold,
+        )
 
     async def search_similar_chunks(
         self,

@@ -6,9 +6,16 @@ import {
   PanelLeftOpen,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings as SettingsIcon,
 } from 'lucide-react';
-import type { WorkspaceItem } from '../types/chat';
+import type { SearchMode, WorkspaceItem } from '../types/chat';
+
+const SEARCH_MODE_OPTIONS: ReadonlyArray<{ value: SearchMode; label: string }> = [
+  { value: 'hybrid', label: 'Hybrid' },
+  { value: 'semantic', label: 'Semantic' },
+  { value: 'lexical', label: 'Lexical' },
+];
 
 interface HeaderProps {
   healthStatus: 'online' | 'offline' | 'checking';
@@ -22,6 +29,8 @@ interface HeaderProps {
   workspaces?: WorkspaceItem[];
   selectedWorkspaceId?: string;
   onSelectWorkspace?: (workspaceId: string) => void;
+  searchMode?: SearchMode;
+  onSelectSearchMode?: (mode: SearchMode) => void;
   isStreaming?: boolean;
   isSidebarOpen?: boolean;
   onToggleSidebar?: () => void;
@@ -39,6 +48,8 @@ export const Header: React.FC<HeaderProps> = ({
   workspaces = [],
   selectedWorkspaceId = '',
   onSelectWorkspace,
+  searchMode = 'hybrid',
+  onSelectSearchMode,
   isStreaming = false,
   isSidebarOpen = true,
   onToggleSidebar,
@@ -67,7 +78,7 @@ export const Header: React.FC<HeaderProps> = ({
               AI Knowledge Platform
             </h1>
             <p className="text-xs text-slate-400">
-              Milestone 9 — Conversation Persistence &amp; Multi-turn RAG
+              Milestone 10 — Hybrid Search (BM25 + RRF) &amp; Persistent RAG
             </p>
           </div>
         </div>
@@ -140,6 +151,37 @@ export const Header: React.FC<HeaderProps> = ({
               </select>
             </div>
           )}
+
+          {/* Search Mode Selector */}
+          <div
+            role="group"
+            aria-label="Search mode"
+            data-testid="search-mode-selector"
+            className="inline-flex items-center gap-1 p-0.5 rounded-md bg-slate-800 border border-slate-700"
+            title="Retrieval search strategy"
+          >
+            <Search className="w-3.5 h-3.5 text-indigo-400 ml-1.5 mr-0.5 shrink-0" />
+            {SEARCH_MODE_OPTIONS.map((option) => {
+              const isSelected = searchMode === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  data-testid={`search-mode-${option.value}`}
+                  aria-pressed={isSelected}
+                  disabled={isStreaming}
+                  onClick={() => onSelectSearchMode?.(option.value)}
+                  className={`px-2 py-0.5 rounded text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    isSelected
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-700/70'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
 
           {/* Active Model */}
           <div

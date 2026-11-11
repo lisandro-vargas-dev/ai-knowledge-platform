@@ -35,7 +35,7 @@ from app.routers import (
 )
 from app.routers.documents import set_document_service
 from app.routers.rag import set_rag_service
-from app.routers.search import set_search_service
+from app.routers.search import set_hybrid_search_service, set_search_service
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -43,6 +43,7 @@ from app.schemas import (
 )
 from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
+from app.services.hybrid_search_service import HybridSearchService
 from app.services.rag_service import RAGService
 from app.services.vector_search_service import VectorSearchService
 
@@ -72,15 +73,21 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     embedding_service = EmbeddingService(settings)
     document_service = DocumentService(embedding_service=embedding_service)
     search_service = VectorSearchService(embedding_service=embedding_service)
+    hybrid_search_service = HybridSearchService(
+        vector_search_service=search_service,
+        settings=settings,
+    )
     rag_service = RAGService(
         vector_search_service=search_service,
         chat_service=chat_service,
         settings=settings,
+        hybrid_search_service=hybrid_search_service,
     )
 
     _chat_service = chat_service
     set_document_service(document_service)
     set_search_service(search_service)
+    set_hybrid_search_service(hybrid_search_service)
     set_rag_service(rag_service)
 
     logger.info(
@@ -96,6 +103,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         _chat_service = None
         set_document_service(None)
         set_search_service(None)
+        set_hybrid_search_service(None)
         set_rag_service(None)
         await client.close()
         await embedding_service.close()

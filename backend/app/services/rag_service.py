@@ -12,7 +12,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any, Optional
 
 from fastapi import HTTPException, status
@@ -27,6 +27,7 @@ from app.models.workspace import Workspace
 from app.schemas.chat import ChatCompletionRequest, ChatMessage
 from app.schemas.rag import RAGQueryRequest, RAGResponse, RAGSourceCitation
 from app.services import conversation_service
+from app.services.hybrid_search_service import ALLOWED_SEARCH_MODES, HybridSearchService
 from app.services.vector_search_service import SearchResult, VectorSearchService
 
 logger = logging.getLogger(__name__)
@@ -60,10 +61,15 @@ class RAGService:
         vector_search_service: Optional[VectorSearchService] = None,
         chat_service: Optional[ChatService] = None,
         settings: Optional[Settings] = None,
+        hybrid_search_service: Optional[HybridSearchService] = None,
     ) -> None:
-        self.vector_search_service = vector_search_service or VectorSearchService()
-        self._chat_service = chat_service
         self.settings = settings or get_settings()
+        self.vector_search_service = vector_search_service or VectorSearchService()
+        self.hybrid_search_service = hybrid_search_service or HybridSearchService(
+            vector_search_service=self.vector_search_service,
+            settings=self.settings,
+        )
+        self._chat_service = chat_service
 
     @property
     def chat_service(self) -> ChatService:
@@ -74,10 +80,54 @@ class RAGService:
         self._chat_service = ChatService(client)
         return self._chat_service
 
+    @staticmethod
+    def _to_search_result(item: SearchResult | dict[str, Any]) -> SearchResult:
+        """Normalize a HybridSearchService dict or SearchResult into SearchResult."""
+        if isinstance(item, SearchResult):
+            return item
+        return SearchResult(
+            chunk_id=item["chunk_id"],
+            document_id=item["document_id"],
+            document_name=item["document_name"],
+            content=item["content"],
+            similarity_score=float(item.get("similarity_score", 0.0)),
+            chunk_index=item["chunk_index"],
+            metadata_json=item.get("metadata_json"),
+            match_type=item.get("match_type"),
+            combined_score=item.get("combined_score"),
+            dense_score=item.get("dense_score"),
+            lexical_score=item.get("lexical_score"),
+            dense_rank=item.get("dense_rank"),
+            lexical_rank=item.get("lexical_rank"),
+        )
+
+    def _resolve_search_mode(
+        self,
+        request: RAGQueryRequest,
+        search_mode: str | None = None,
+    ) -> str:
+        """Resolve query-level search_mode, falling back to configured default."""
+        if search_mode is not None:
+            resolved = search_mode
+        elif "search_mode" in request.model_fields_set:
+            resolved = request.search_mode
+        else:
+            resolved = self.settings.hybrid_search_default_mode
+
+        if resolved not in ALLOWED_SEARCH_MODES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Invalid search_mode '{resolved}'. "
+                    f"Allowed values: {sorted(ALLOWED_SEARCH_MODES)}."
+                ),
+            )
+        return resolved
+
     def build_grounded_prompt(
         self,
         question: str,
-        retrieved_chunks: list[SearchResult],
+        retrieved_chunks: Sequence[SearchResult | dict[str, Any]],
         history: list[dict[str, str]] | None = None,
     ) -> list[ChatMessage]:
         """Construct a grounded prompt with strict anti-hallucination rules and memory.
@@ -99,7 +149,8 @@ class RAGService:
             )
         else:
             context_blocks: list[str] = []
-            for idx, chunk in enumerate(retrieved_chunks, start=1):
+            for idx, raw_chunk in enumerate(retrieved_chunks, start=1):
+                chunk = self._to_search_result(raw_chunk)
                 context_blocks.append(
                     f"--- [Source {idx}] Document: {chunk.document_name} (Chunk #{chunk.chunk_index}) ---\n"
                     f"{chunk.content}"
@@ -127,20 +178,32 @@ class RAGService:
         messages.append(ChatMessage(role="user", content=question))
         return messages
 
-    def _to_citations(self, retrieved_chunks: list[SearchResult]) -> list[RAGSourceCitation]:
+    def _to_citations(
+        self,
+        retrieved_chunks: Sequence[SearchResult | dict[str, Any]],
+    ) -> list[RAGSourceCitation]:
         """Convert internal search results into RAGSourceCitation models."""
-        return [
-            RAGSourceCitation(
-                chunk_id=chunk.chunk_id,
-                document_id=chunk.document_id,
-                document_name=chunk.document_name,
-                chunk_index=chunk.chunk_index,
-                content=chunk.content,
-                similarity_score=chunk.similarity_score,
-                metadata_json=chunk.metadata_json,
+        citations: list[RAGSourceCitation] = []
+        for raw_chunk in retrieved_chunks:
+            chunk = self._to_search_result(raw_chunk)
+            citations.append(
+                RAGSourceCitation(
+                    chunk_id=chunk.chunk_id,
+                    document_id=chunk.document_id,
+                    document_name=chunk.document_name,
+                    chunk_index=chunk.chunk_index,
+                    content=chunk.content,
+                    similarity_score=chunk.similarity_score,
+                    match_type=chunk.match_type,  # type: ignore[arg-type]
+                    combined_score=chunk.combined_score,
+                    dense_score=chunk.dense_score,
+                    lexical_score=chunk.lexical_score,
+                    dense_rank=chunk.dense_rank,
+                    lexical_rank=chunk.lexical_rank,
+                    metadata_json=chunk.metadata_json,
+                )
             )
-            for chunk in retrieved_chunks
-        ]
+        return citations
 
     async def prepare_rag_context(
         self,
@@ -148,6 +211,7 @@ class RAGService:
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
         history: list[dict[str, str]] | None = None,
+        search_mode: str | None = None,
     ) -> tuple[list[RAGSourceCitation], list[ChatMessage]]:
         """Validate workspace, retrieve matching chunks, and build grounded messages."""
         workspace = await session.get(Workspace, workspace_id)
@@ -157,13 +221,16 @@ class RAGService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        retrieved_chunks = await self.vector_search_service.search_similar_chunks(
-            session=session,
+        resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
+        retrieved_raw = await self.hybrid_search_service.search(
             workspace_id=workspace_id,
-            query_text=request.question,
+            query=request.question,
             top_k=request.top_k,
+            search_mode=resolved_mode,
             score_threshold=request.score_threshold,
+            session=session,
         )
+        retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
 
         messages = self.build_grounded_prompt(
             request.question,
@@ -178,6 +245,7 @@ class RAGService:
         session: AsyncSession,
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
+        search_mode: str | None = None,
     ) -> tuple[
         uuid.UUID,
         list[RAGSourceCitation],
@@ -216,13 +284,16 @@ class RAGService:
                 limit=self.settings.chat_memory_window_size,
             )
 
-        retrieved_chunks = await self.vector_search_service.search_similar_chunks(
-            session=session,
+        resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
+        retrieved_raw = await self.hybrid_search_service.search(
             workspace_id=workspace_id,
-            query_text=request.question,
+            query=request.question,
             top_k=request.top_k,
+            search_mode=resolved_mode,
             score_threshold=request.score_threshold,
+            session=session,
         )
+        retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
 
         if conversation is None:
             conversation = await conversation_service.create_conversation(
@@ -267,6 +338,7 @@ class RAGService:
         session: AsyncSession,
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
+        search_mode: str | None = None,
     ) -> RAGResponse:
         """Execute the end-to-end RAG pipeline for a workspace."""
         history: list[dict[str, str]] | None = None
@@ -297,6 +369,7 @@ class RAGService:
             workspace_id=workspace_id,
             request=request,
             history=history,
+            search_mode=search_mode,
         )
         chat_request = self._build_chat_request(messages, request)
         chat_response = await self.chat_service.complete(chat_request)
@@ -409,12 +482,14 @@ class RAGService:
         session: AsyncSession,
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
+        search_mode: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """Execute retrieval, persist conversation turn, and stream SSE frames."""
         conversation_id, sources, messages, session_factory = await self.prepare_rag_stream(
             session=session,
             workspace_id=workspace_id,
             request=request,
+            search_mode=search_mode,
         )
         async for frame in self.stream_rag_events(
             sources=sources,

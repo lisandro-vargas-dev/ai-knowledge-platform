@@ -8,6 +8,7 @@ or a .env file, never hard-coded.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
@@ -97,6 +98,56 @@ class Settings(BaseSettings):
     def CHAT_MEMORY_WINDOW_SIZE(self) -> int:
         """Uppercase alias for chat_memory_window_size."""
         return self.chat_memory_window_size
+
+    # --- Hybrid Search & Reciprocal Rank Fusion ---
+    hybrid_search_enabled: bool = Field(
+        default=True,
+        description="Enable hybrid retrieval combining dense vector search and BM25 lexical search.",
+    )
+    hybrid_search_default_mode: Literal["hybrid", "semantic", "lexical"] = Field(
+        default="hybrid",
+        description="Default search mode ('hybrid', 'semantic', or 'lexical').",
+    )
+    rrf_k: int = Field(
+        default=60,
+        ge=1,
+        description="Smoothing constant k for Reciprocal Rank Fusion (RRF).",
+    )
+    dense_weight: float = Field(
+        default=0.7,
+        ge=0.0,
+        description="Weight for dense vector search rankings in RRF.",
+    )
+    lexical_weight: float = Field(
+        default=0.3,
+        ge=0.0,
+        description="Weight for lexical BM25 search rankings in RRF.",
+    )
+
+    @property
+    def HYBRID_SEARCH_ENABLED(self) -> bool:
+        """Uppercase alias for hybrid_search_enabled."""
+        return self.hybrid_search_enabled
+
+    @property
+    def HYBRID_SEARCH_DEFAULT_MODE(self) -> str:
+        """Uppercase alias for hybrid_search_default_mode."""
+        return self.hybrid_search_default_mode
+
+    @property
+    def RRF_K(self) -> int:
+        """Uppercase alias for rrf_k."""
+        return self.rrf_k
+
+    @property
+    def DENSE_WEIGHT(self) -> float:
+        """Uppercase alias for dense_weight."""
+        return self.dense_weight
+
+    @property
+    def LEXICAL_WEIGHT(self) -> float:
+        """Uppercase alias for lexical_weight."""
+        return self.lexical_weight
 
     @field_validator("embedding_dimensions")
     @classmethod

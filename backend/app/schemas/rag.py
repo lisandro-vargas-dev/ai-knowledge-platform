@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -37,6 +37,10 @@ class RAGQueryRequest(BaseModel):
         le=1.0,
         validation_alias=AliasChoices("score_threshold", "similarity_threshold"),
         description="Minimum cosine similarity threshold for retrieved chunks.",
+    )
+    search_mode: Literal["hybrid", "semantic", "lexical"] = Field(
+        default="hybrid",
+        description="Retrieval mode: 'hybrid' (dense + BM25 RRF), 'semantic', or 'lexical'.",
     )
     model: str | None = Field(
         default=None,
@@ -81,7 +85,31 @@ class RAGSourceCitation(BaseModel):
     )
     similarity_score: float = Field(
         ...,
-        description="Cosine similarity score between query and chunk.",
+        description="Normalized relevance or cosine similarity score (0.0 to 1.0).",
+    )
+    match_type: Literal["hybrid", "semantic", "lexical"] | None = Field(
+        default=None,
+        description="Retrieval match type indicating which pass(es) matched the chunk.",
+    )
+    combined_score: float | None = Field(
+        default=None,
+        description="Combined RRF or retrieval ranking score.",
+    )
+    dense_score: float | None = Field(
+        default=None,
+        description="Raw dense vector similarity score when matched semantically.",
+    )
+    lexical_score: float | None = Field(
+        default=None,
+        description="Raw BM25 score when matched lexically.",
+    )
+    dense_rank: int | None = Field(
+        default=None,
+        description="1-based rank in the dense retrieval list, if present.",
+    )
+    lexical_rank: int | None = Field(
+        default=None,
+        description="1-based rank in the lexical BM25 retrieval list, if present.",
     )
     metadata_json: dict[str, Any] | None = Field(
         default=None,

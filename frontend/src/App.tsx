@@ -17,6 +17,8 @@ export default function App() {
     isLoadingConversation,
     error,
     settings,
+    searchMode,
+    setSearchMode,
     workspaces,
     selectedWorkspaceId,
     setSelectedWorkspaceId,
@@ -91,6 +93,8 @@ export default function App() {
         workspaces={workspaces}
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={setSelectedWorkspaceId}
+        searchMode={searchMode}
+        onSelectSearchMode={setSearchMode}
         isStreaming={isStreaming}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}

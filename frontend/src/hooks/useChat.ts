@@ -15,6 +15,7 @@ import type {
   ApiChatMessage,
   ChatCompletionRequest,
   ChatSettings,
+  SearchMode,
   UIMessage,
   WorkspaceItem,
 } from '../types/chat';
@@ -26,6 +27,27 @@ const DEFAULT_SETTINGS: ChatSettings = {
   temperature: 0.7,
   maxTokens: 1024,
 };
+
+const SEARCH_MODE_STORAGE_KEY = 'ai_knowledge_platform_search_mode';
+const DEFAULT_SEARCH_MODE: SearchMode = 'hybrid';
+
+function isSearchMode(value: unknown): value is SearchMode {
+  return value === 'hybrid' || value === 'semantic' || value === 'lexical';
+}
+
+function readStoredSearchMode(): SearchMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = window.localStorage.getItem(SEARCH_MODE_STORAGE_KEY);
+      if (isSearchMode(stored)) {
+        return stored;
+      }
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return DEFAULT_SEARCH_MODE;
+}
 
 function generateId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -43,6 +65,7 @@ export function useChat() {
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
+  const [searchMode, setSearchModeState] = useState<SearchMode>(() => readStoredSearchMode());
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [isLoadingConversations, setIsLoadingConversations] = useState<boolean>(false);
@@ -280,6 +303,7 @@ export function useChat() {
       try {
         await streamRAGResponse(workspaceId, question, {
           conversation_id: activeConversationId ?? undefined,
+          search_mode: searchMode,
           model: settings.model.trim() || undefined,
           temperature: settings.temperature,
           max_tokens: settings.maxTokens >= 1 ? settings.maxTokens : 1024,
@@ -374,7 +398,7 @@ export function useChat() {
         setIsLoading(false);
       }
     },
-    [settings, activeConversationId, refreshConversations],
+    [settings, searchMode, activeConversationId, refreshConversations],
   );
 
   const sendMessage = useCallback(
@@ -460,6 +484,17 @@ export function useChat() {
     setSettings((prev) => ({ ...prev, ...partial }));
   }, []);
 
+  const setSearchMode = useCallback((mode: SearchMode) => {
+    setSearchModeState(mode);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(SEARCH_MODE_STORAGE_KEY, mode);
+      }
+    } catch {
+      // Ignore storage write errors in restricted environments.
+    }
+  }, []);
+
   return {
     messages,
     isLoading,
@@ -469,6 +504,8 @@ export function useChat() {
     error,
     lastFailedInput,
     settings,
+    searchMode,
+    setSearchMode,
     workspaces,
     selectedWorkspaceId,
     setSelectedWorkspaceId: selectWorkspace,
