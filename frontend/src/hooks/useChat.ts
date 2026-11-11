@@ -71,6 +71,8 @@ export function useChat() {
   const [isLoadingConversations, setIsLoadingConversations] = useState<boolean>(false);
   const [isLoadingConversation, setIsLoadingConversation] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const conversationLoadSeqRef = useRef<number>(0);
+  const conversationsListSeqRef = useRef<number>(0);
 
   const totalTokensUsed = useMemo(() => {
     return messages.reduce((acc, msg) => acc + (msg.usage?.total_tokens ?? 0), 0);
@@ -100,16 +102,19 @@ export function useChat() {
   }, []);
 
   const refreshConversations = useCallback(async (workspaceId?: string) => {
+    const seq = ++conversationsListSeqRef.current;
     setIsLoadingConversations(true);
     try {
       const items = await apiListConversations(workspaceId || undefined);
-      if (Array.isArray(items)) {
+      if (seq === conversationsListSeqRef.current && Array.isArray(items)) {
         setConversations(items);
       }
     } catch {
       // Keep current conversation list if backend is offline or unavailable.
     } finally {
-      setIsLoadingConversations(false);
+      if (seq === conversationsListSeqRef.current) {
+        setIsLoadingConversations(false);
+      }
     }
   }, []);
 
@@ -126,7 +131,9 @@ export function useChat() {
   }, []);
 
   const startNewChat = useCallback(() => {
+    conversationLoadSeqRef.current += 1;
     stopGeneration();
+    setIsLoadingConversation(false);
     setMessages([]);
     setActiveConversationId(null);
     setError(null);
@@ -135,8 +142,10 @@ export function useChat() {
 
   const selectWorkspace = useCallback(
     (workspaceId: string) => {
-      if (activeConversationId !== null) {
+      if (workspaceId !== selectedWorkspaceId) {
+        conversationLoadSeqRef.current += 1;
         stopGeneration();
+        setIsLoadingConversation(false);
         setMessages([]);
         setActiveConversationId(null);
         setError(null);
@@ -145,11 +154,12 @@ export function useChat() {
       setSelectedWorkspaceId(workspaceId);
       void refreshConversations(workspaceId || undefined);
     },
-    [activeConversationId, stopGeneration, refreshConversations],
+    [selectedWorkspaceId, stopGeneration, refreshConversations],
   );
 
   const loadConversation = useCallback(
     async (conversationId: string) => {
+      const seq = ++conversationLoadSeqRef.current;
       stopGeneration();
       setIsLoadingConversation(true);
       setError(null);
@@ -157,9 +167,14 @@ export function useChat() {
 
       try {
         const detail = await apiGetConversation(conversationId);
+        if (seq !== conversationLoadSeqRef.current) {
+          return;
+        }
         setActiveConversationId(detail.id);
-        if (detail.workspace_id) {
-          setSelectedWorkspaceId(detail.workspace_id);
+        const targetWorkspaceId = detail.workspace_id ?? '';
+        if (targetWorkspaceId !== selectedWorkspaceId) {
+          setSelectedWorkspaceId(targetWorkspaceId);
+          void refreshConversations(targetWorkspaceId || undefined);
         }
         const hydratedMessages: UIMessage[] = detail.messages
           .filter((msg) => msg.role === 'user' || msg.role === 'assistant')
@@ -172,16 +187,21 @@ export function useChat() {
           }));
         setMessages(hydratedMessages);
       } catch (err) {
+        if (seq !== conversationLoadSeqRef.current) {
+          return;
+        }
         const apiErr =
           err instanceof ApiError
             ? err
             : new ApiError(0, 'Failed to load conversation', err instanceof Error ? err.message : String(err));
         setError(apiErr);
       } finally {
-        setIsLoadingConversation(false);
+        if (seq === conversationLoadSeqRef.current) {
+          setIsLoadingConversation(false);
+        }
       }
     },
-    [stopGeneration],
+    [selectedWorkspaceId, stopGeneration, refreshConversations],
   );
 
   const renameConversation = useCallback(
@@ -393,9 +413,9 @@ export function useChat() {
       } finally {
         if (abortControllerRef.current === controller) {
           abortControllerRef.current = null;
+          setIsStreaming(false);
+          setIsLoading(false);
         }
-        setIsStreaming(false);
-        setIsLoading(false);
       }
     },
     [settings, searchMode, activeConversationId, refreshConversations],

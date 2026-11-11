@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -262,6 +263,76 @@ class TestHybridSearchServiceOrchestration:
         service = HybridSearchService(session=db_session)
         with pytest.raises(ValueError, match="Invalid search_mode"):
             await service.search(uuid.uuid4(), "query", search_mode="invalid_mode")
+
+    async def test_lexical_fetch_defers_embedding_column_projection(
+        self, db_session: AsyncSession
+    ) -> None:
+        ws, chunks = await _seed_workspace_with_chunks(
+            db_session,
+            [("deferred.txt", "Defer embedding projection during BM25 lexical scan.")],
+        )
+        ws_id = ws.id
+        chunks[0].embedding = [0.1] * 1536
+        await db_session.commit()
+        db_session.expire_all()
+
+        service = HybridSearchService(session=db_session)
+        compiled_sql = str(service._build_workspace_chunks_stmt(ws_id).compile())
+        assert "embedding" not in compiled_sql.lower()
+
+        fetched_chunks, _, _ = await service._fetch_workspace_chunks(db_session, ws_id)
+        assert len(fetched_chunks) == 1
+        assert "embedding" in inspect(fetched_chunks[0]).unloaded
+
+        results = await service.search(
+            workspace_id=ws_id,
+            query="BM25 lexical scan",
+            top_k=5,
+            search_mode="lexical",
+        )
+        assert len(results) == 1
+        assert results[0]["match_type"] == "lexical"
+
+    async def test_hybrid_score_threshold_compares_against_normalized_score(
+        self, db_session: AsyncSession
+    ) -> None:
+        ws, chunks = await _seed_workspace_with_chunks(
+            db_session,
+            [("norm.txt", "Hybrid normalized score threshold check.")],
+        )
+        c0 = chunks[0]
+        mock_vector = MagicMock(spec=VectorSearchService)
+        mock_vector.similarity_search = AsyncMock(
+            return_value=[
+                SearchResult(
+                    chunk_id=c0.id,
+                    document_id=c0.document_id,
+                    document_name="norm.txt",
+                    content=c0.content,
+                    similarity_score=0.85,
+                    chunk_index=0,
+                )
+            ]
+        )
+
+        service = HybridSearchService(
+            session=db_session,
+            vector_search_service=mock_vector,
+            lexical_search_service=LexicalSearchService(),
+            rerank_service=RerankService(),
+        )
+        # Rank 1 in both passes gives combined_score = 1/61 (~0.0164), normalized_score = 1.0.
+        # A threshold of 0.8 (well above raw RRF 0.0164) must still retain the match.
+        results = await service.search(
+            workspace_id=ws.id,
+            query="Hybrid normalized score",
+            top_k=5,
+            search_mode="hybrid",
+            score_threshold=0.8,
+        )
+        assert len(results) == 1
+        assert results[0]["normalized_score"] == pytest.approx(1.0)
+        assert results[0]["combined_score"] == pytest.approx(1.0 / 61.0)
 
 
 class TestHybridSearchAPIEndpoint:

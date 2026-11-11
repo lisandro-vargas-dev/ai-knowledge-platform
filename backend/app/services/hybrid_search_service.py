@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import Settings, get_settings
 from app.models.document import Document
@@ -67,20 +68,27 @@ class HybridSearchService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
+    @staticmethod
+    def _build_workspace_chunks_stmt(workspace_id: uuid.UUID) -> Any:
+        """Build workspace chunk query excluding heavy vector embeddings."""
+        return (
+            select(DocumentChunk, Document.filename)
+            .options(defer(DocumentChunk.embedding))
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                Document.workspace_id == workspace_id,
+                Document.status == "indexed",
+            )
+            .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
+        )
+
     async def _fetch_workspace_chunks(
         self,
         session: AsyncSession,
         workspace_id: uuid.UUID,
     ) -> tuple[list[DocumentChunk], dict[uuid.UUID, DocumentChunk], dict[uuid.UUID, str]]:
         """Load indexed DocumentChunk records and parent filenames for a workspace."""
-        stmt = (
-            select(DocumentChunk, Document.filename)
-            .join(Document, DocumentChunk.document_id == Document.id)
-            .where(
-                Document.workspace_id == workspace_id,
-                Document.status == "indexed",
-            )
-        )
+        stmt = self._build_workspace_chunks_stmt(workspace_id)
         rows = (await session.execute(stmt)).all()
 
         chunks: list[DocumentChunk] = []

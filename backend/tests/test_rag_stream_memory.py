@@ -331,3 +331,63 @@ class TestRAGStreamingMemory:
         assert len(assistant_msgs) == 2
         assert assistant_msgs[0]["citations"][0]["match_type"] == "hybrid"
         assert assistant_msgs[1]["citations"][0]["match_type"] == "lexical"
+
+    async def test_next_turn_after_interrupted_stream_coalesces_consecutive_user_messages(
+        self,
+        async_client: AsyncClient,
+        mock_streaming_chat: MagicMock,
+        captured_requests: list[Any],
+    ) -> None:
+        """Interrupted/cancelled streams leave an orphaned user turn; subsequent turns must not emit consecutive user roles."""
+        workspace_id = await self._create_workspace_with_doc(async_client)
+
+        async def _failing_once(request) -> AsyncGenerator[str, None]:
+            captured_requests.append(request)
+            yield "Partial "
+            raise LLMProviderError("Upstream error before completion")
+
+        original_stream = mock_streaming_chat.stream.side_effect
+        mock_streaming_chat.stream = MagicMock(side_effect=_failing_once)
+
+        # Turn 1 fails mid-stream after committing user message
+        q1 = "What is Olympus Mons height?"
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": q1},
+        ) as failed_resp:
+            assert failed_resp.status_code == 200
+            conv_id = failed_resp.headers.get("x-conversation-id")
+            assert conv_id is not None
+            _ = await failed_resp.aread()
+
+        # Restore working stream for retry and follow-up
+        mock_streaming_chat.stream = MagicMock(side_effect=original_stream)
+
+        # Retry exact same question q1 -> must NOT duplicate user message in LLM prompt
+        async with async_client.stream(
+            "POST",
+            f"/workspaces/{workspace_id}/rag/stream",
+            json={"question": q1, "conversation_id": conv_id},
+        ) as retry_resp:
+            assert retry_resp.status_code == 200
+            _ = await retry_resp.aread()
+
+        retry_messages = captured_requests[1].messages
+        assert [m.role for m in retry_messages] == ["system", "user"]
+        assert retry_messages[1].content == q1
+
+        # Also test coalescing when two distinct consecutive user prompts occur in history
+        rag_svc = app.dependency_overrides[get_rag_service]()
+        prompt_msgs = rag_svc.build_grounded_prompt(
+            question="Follow-up question",
+            retrieved_chunks=[],
+            history=[
+                {"role": "user", "content": "Interrupted question A"},
+                {"role": "user", "content": "Interrupted question B"},
+            ],
+        )
+        assert [m.role for m in prompt_msgs] == ["system", "user"]
+        assert prompt_msgs[1].content == (
+            "Interrupted question A\n\nInterrupted question B\n\nFollow-up question"
+        )

@@ -236,5 +236,13 @@ class LexicalSearchService:
             if score > 0.0:
                 scored_chunks.append((chunk, score))
 
-        scored_chunks.sort(key=lambda item: item[1], reverse=True)
+        scored_chunks.sort(
+            key=lambda item: (
+                -item[1],
+                getattr(item[0], "chunk_index", 0)
+                if getattr(item[0], "chunk_index", None) is not None
+                else 0,
+                str(getattr(item[0], "id", "")),
+            )
+        )
         return scored_chunks[:top_k]

@@ -173,9 +173,30 @@ class RAGService:
             for item in history:
                 role = item.get("role", "")
                 content = item.get("content", "")
-                if role in {"system", "user", "assistant"} and content:
+                if (
+                    role not in {"system", "user", "assistant"}
+                    or not content
+                    or not content.strip()
+                ):
+                    continue
+                if role == "user" and messages[-1].role == "user":
+                    if messages[-1].content.strip() == content.strip():
+                        continue
+                    messages[-1] = ChatMessage(
+                        role="user",
+                        content=f"{messages[-1].content}\n\n{content}",
+                    )
+                else:
                     messages.append(ChatMessage(role=role, content=content))
-        messages.append(ChatMessage(role="user", content=question))
+
+        if messages[-1].role == "user":
+            if messages[-1].content.strip() != question.strip():
+                messages[-1] = ChatMessage(
+                    role="user",
+                    content=f"{messages[-1].content}\n\n{question}",
+                )
+        else:
+            messages.append(ChatMessage(role="user", content=question))
         return messages
 
     def _to_citations(

@@ -123,3 +123,39 @@ class TestBM25Ranking:
             LexicalSearchService(b=1.5)
         with pytest.raises(ValueError, match="b"):
             LexicalSearchService(b=-0.1)
+
+    def test_tie_breaking_is_deterministic_regardless_of_input_order(self) -> None:
+        service = LexicalSearchService()
+        c_first = _make_chunk("Identical pgvector hybrid search content", chunk_index=0)
+        c_second = _make_chunk("Identical pgvector hybrid search content", chunk_index=1)
+        c_same_idx_low = DocumentChunk(
+            id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+            document_id=uuid.uuid4(),
+            chunk_index=2,
+            content="Identical pgvector hybrid search content",
+            char_count=40,
+            token_count=5,
+        )
+        c_same_idx_high = DocumentChunk(
+            id=uuid.UUID("00000000-0000-0000-0000-000000000002"),
+            document_id=uuid.uuid4(),
+            chunk_index=2,
+            content="Identical pgvector hybrid search content",
+            char_count=40,
+            token_count=5,
+        )
+
+        forward = service.rank_chunks(
+            "pgvector",
+            [c_first, c_second, c_same_idx_low, c_same_idx_high],
+            top_k=4,
+        )
+        reversed_input = service.rank_chunks(
+            "pgvector",
+            [c_same_idx_high, c_same_idx_low, c_second, c_first],
+            top_k=4,
+        )
+
+        expected_order = [c_first.id, c_second.id, c_same_idx_low.id, c_same_idx_high.id]
+        assert [c.id for c, _ in forward] == expected_order
+        assert [c.id for c, _ in reversed_input] == expected_order
