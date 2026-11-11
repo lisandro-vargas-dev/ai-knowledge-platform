@@ -8,6 +8,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.rag import RAGMetrics
+
 
 class ChatMessageRead(BaseModel):
     """Serialized persisted chat message."""
@@ -17,9 +19,14 @@ class ChatMessageRead(BaseModel):
     role: str
     content: str
     citations: Optional[list[dict[str, Any]]] = None
+    metrics: RAGMetrics | dict[str, Any] | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ChatMessageDetail(ChatMessageRead):
+    """Detailed serialized chat message including citations and telemetry metrics."""
 
 
 class ConversationCreate(BaseModel):

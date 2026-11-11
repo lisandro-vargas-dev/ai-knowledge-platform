@@ -233,4 +233,81 @@ describe('useChat Audit Hardening — Workspace Switching & Stream Cancellation'
     expect(result.current.activeConversationId).toBeNull();
     expect(result.current.messages).toEqual([]);
   });
+
+  it('wires onMetrics during RAG stream and hydrates persisted metrics in loadConversation', async () => {
+    const streamedMetrics = {
+      dense_retrieval_ms: 10.0,
+      lexical_retrieval_ms: 5.0,
+      rerank_ms: 1.0,
+      total_retrieval_ms: 16.5,
+      ttft_ms: 30.0,
+      llm_generation_ms: 100.0,
+      total_duration_ms: 130.0,
+      prompt_tokens: 80,
+      completion_tokens: 20,
+      total_tokens: 100,
+      tokens_per_second: 200.0,
+      chunks_retrieved: 2,
+      search_mode: 'hybrid',
+    };
+
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _q, options) => {
+        options?.onConversationId?.('conv-metrics-1');
+        options?.onToken?.('Answer text.');
+        options?.onMetrics?.(streamedMetrics);
+        options?.onDone?.({ finish_reason: 'stop' });
+      },
+    );
+
+    const { result } = renderHook(() => useChat());
+    act(() => {
+      result.current.setSelectedWorkspaceId('ws-1');
+    });
+
+    await act(async () => {
+      await result.current.sendMessage('Test telemetry');
+    });
+
+    expect(result.current.messages).toHaveLength(2);
+    expect(result.current.messages[1].metrics).toEqual(streamedMetrics);
+    expect(result.current.totalTokensUsed).toBe(100);
+
+    const historicalMetrics = { ...streamedMetrics, total_tokens: 240, search_mode: 'lexical' };
+    vi.mocked(conversationApi.getConversation).mockResolvedValueOnce({
+      id: 'conv-metrics-hist',
+      workspace_id: 'ws-1',
+      title: 'Historical Telemetry',
+      created_at: '2026-11-11T00:00:00Z',
+      updated_at: '2026-11-11T00:00:00Z',
+      messages: [
+        {
+          id: 'u1',
+          conversation_id: 'conv-metrics-hist',
+          role: 'user',
+          content: 'Q',
+          citations: null,
+          metrics: null,
+          created_at: '2026-11-11T00:00:00Z',
+        },
+        {
+          id: 'a1',
+          conversation_id: 'conv-metrics-hist',
+          role: 'assistant',
+          content: 'A',
+          citations: null,
+          metrics: historicalMetrics,
+          created_at: '2026-11-11T00:00:01Z',
+        },
+      ],
+    });
+
+    await act(async () => {
+      await result.current.loadConversation('conv-metrics-hist');
+    });
+
+    expect(result.current.messages[0].metrics).toBeUndefined();
+    expect(result.current.messages[1].metrics).toEqual(historicalMetrics);
+    expect(result.current.totalTokensUsed).toBe(240);
+  });
 });

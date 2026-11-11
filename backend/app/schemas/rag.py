@@ -117,6 +117,50 @@ class RAGSourceCitation(BaseModel):
     )
 
 
+class RAGMetrics(BaseModel):
+    """Telemetry and performance metrics for a RAG pipeline execution."""
+
+    dense_retrieval_ms: float = Field(
+        ..., ge=0.0, description="Dense vector search latency in ms"
+    )
+    lexical_retrieval_ms: float = Field(
+        ..., ge=0.0, description="BM25 lexical search latency in ms"
+    )
+    rerank_ms: float = Field(
+        ..., ge=0.0, description="RRF reciprocal rank fusion latency in ms"
+    )
+    total_retrieval_ms: float = Field(
+        ..., ge=0.0, description="Total retrieval pipeline latency in ms"
+    )
+    ttft_ms: float = Field(
+        ..., ge=0.0, description="Time to first token in ms from stream start"
+    )
+    llm_generation_ms: float = Field(
+        ..., ge=0.0, description="LLM token streaming duration in ms"
+    )
+    total_duration_ms: float = Field(
+        ..., ge=0.0, description="End-to-end request latency in ms"
+    )
+    prompt_tokens: int = Field(
+        ..., ge=0, description="Estimated or actual prompt tokens"
+    )
+    completion_tokens: int = Field(
+        ..., ge=0, description="Generated response tokens count"
+    )
+    total_tokens: int = Field(
+        ..., ge=0, description="Total tokens consumed"
+    )
+    tokens_per_second: float = Field(
+        ..., ge=0.0, description="Generation throughput in tokens/sec"
+    )
+    chunks_retrieved: int = Field(
+        ..., ge=0, description="Number of context chunks injected"
+    )
+    search_mode: str = Field(
+        ..., description="hybrid | semantic | lexical"
+    )
+
+
 class RAGResponse(BaseModel):
     """Response returned by the workspace RAG endpoint."""
 
@@ -139,4 +183,8 @@ class RAGResponse(BaseModel):
     context_found: bool = Field(
         ...,
         description="True if relevant document chunks were retrieved, False otherwise.",
+    )
+    metrics: RAGMetrics | None = Field(
+        default=None,
+        description="Performance and token telemetry metrics for the RAG pipeline.",
     )

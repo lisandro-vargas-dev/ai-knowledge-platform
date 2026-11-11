@@ -230,4 +230,55 @@ describe('MessageItem Security & Citation Resilience', () => {
     await userEvent.click(screen.getByRole('button', { name: /close chunk preview/i }));
     expect(screen.queryByTestId('citation-inline-preview')).not.toBeInTheDocument();
   });
+
+  it('renders MetricsBadge only for assistant messages when metrics are provided', () => {
+    const sampleMetrics = {
+      dense_retrieval_ms: 11.2,
+      lexical_retrieval_ms: 3.4,
+      rerank_ms: 0.7,
+      total_retrieval_ms: 15.8,
+      ttft_ms: 38.0,
+      llm_generation_ms: 120.5,
+      total_duration_ms: 158.5,
+      prompt_tokens: 90,
+      completion_tokens: 24,
+      total_tokens: 114,
+      tokens_per_second: 199.2,
+      chunks_retrieved: 2,
+      search_mode: 'hybrid',
+    };
+
+    const assistantWithMetrics: UIMessage = {
+      id: 'msg-metrics-1',
+      role: 'assistant',
+      content: 'Grounded answer.',
+      createdAt: '2026-11-11T00:00:00Z',
+      metrics: sampleMetrics,
+    };
+
+    const { rerender } = render(<MessageItem message={assistantWithMetrics} />);
+    expect(screen.getByTestId('metrics-badge')).toBeInTheDocument();
+    expect(screen.getByTestId('metrics-summary')).toHaveTextContent(
+      '159ms · TTFT 38ms · 114 tokens (199.2 tok/s)',
+    );
+
+    const assistantWithoutMetrics: UIMessage = {
+      id: 'msg-no-metrics',
+      role: 'assistant',
+      content: 'Plain answer.',
+      createdAt: '2026-11-11T00:00:00Z',
+    };
+    rerender(<MessageItem message={assistantWithoutMetrics} />);
+    expect(screen.queryByTestId('metrics-badge')).not.toBeInTheDocument();
+
+    const userMessageWithMetrics: UIMessage = {
+      id: 'msg-user-metrics',
+      role: 'user',
+      content: 'User prompt.',
+      createdAt: '2026-11-11T00:00:00Z',
+      metrics: sampleMetrics,
+    };
+    rerender(<MessageItem message={userMessageWithMetrics} />);
+    expect(screen.queryByTestId('metrics-badge')).not.toBeInTheDocument();
+  });
 });

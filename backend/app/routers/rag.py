@@ -101,7 +101,14 @@ async def stream_workspace_rag(
 ) -> StreamingResponse:
     """Stream grounded workspace question answering as Server-Sent Events (SSE)."""
     search_mode = body.search_mode if "search_mode" in body.model_fields_set else None
-    conversation_id, sources, messages, session_factory = await service.prepare_rag_stream(
+    (
+        conversation_id,
+        sources,
+        messages,
+        session_factory,
+        retrieval_metrics,
+        pipeline_start,
+    ) = await service.prepare_rag_stream_with_telemetry(
         session=session,
         workspace_id=workspace_id,
         request=body,
@@ -115,6 +122,8 @@ async def stream_workspace_rag(
             conversation_id=conversation_id,
             user_prompt=body.question,
             session_factory=session_factory,
+            retrieval_metrics=retrieval_metrics,
+            pipeline_start=pipeline_start,
         ),
         media_type="text/event-stream",
         headers={**SSE_HEADERS, "X-Conversation-Id": str(conversation_id)},

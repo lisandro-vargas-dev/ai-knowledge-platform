@@ -1,6 +1,6 @@
-import type { Citation, RAGSourceCitation, SearchMode } from './chat';
+import type { Citation, RAGMetrics, RAGSourceCitation, SearchMode } from './chat';
 
-export type { Citation, SearchMode };
+export type { Citation, RAGMetrics, SearchMode };
 
 export interface Conversation {
   id: string;
@@ -16,6 +16,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   citations: RAGSourceCitation[] | null;
+  metrics?: RAGMetrics | null;
   created_at: string;
 }
 

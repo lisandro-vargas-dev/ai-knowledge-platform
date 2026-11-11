@@ -107,6 +107,11 @@ class ChatMessage(Base):
         nullable=True,
         default=None,
     )
+    metrics: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        default=None,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

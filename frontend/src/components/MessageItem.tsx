@@ -15,6 +15,7 @@ import { ApiError } from '../api/client';
 import { fetchDocumentChunks } from '../services/documentApi';
 import type { RAGSourceCitation, SearchMode, UIMessage } from '../types/chat';
 import type { DocumentChunksResponse } from '../types/document';
+import { MetricsBadge } from './Chat/MetricsBadge';
 
 const MATCH_TYPE_BADGES: Record<SearchMode, { label: string; className: string }> = {
   hybrid: {
@@ -345,6 +346,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({
             />
           )}
         </div>
+
+        {/* RAG Telemetry & Performance Badge */}
+        {!isUser && message.metrics && <MetricsBadge metrics={message.metrics} />}
 
         {/* Retrieved RAG Source Citations */}
         {!isUser && message.sources && message.sources.length > 0 && (

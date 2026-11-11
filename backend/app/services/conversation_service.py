@@ -203,6 +203,7 @@ async def save_message(
     role: str,
     content: str,
     citations: list[dict[str, Any]] | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> ChatMessage:
     """Persist a chat message and advance the parent conversation's updated_at."""
     if role not in VALID_MESSAGE_ROLES:
@@ -232,6 +233,7 @@ async def save_message(
         role=role,
         content=content,
         citations=citations,
+        metrics=metrics,
         created_at=now,
     )
     db.add(message)

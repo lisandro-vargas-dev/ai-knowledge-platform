@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any, Literal
 
@@ -130,7 +131,30 @@ class HybridSearchService:
             return str(doc.filename)
         return "Unknown Document"
 
-    async def search(
+    @staticmethod
+    def _build_retrieval_metrics(
+        *,
+        dense_retrieval_ms: float,
+        lexical_retrieval_ms: float,
+        rerank_ms: float,
+        t_retrieval_start: float,
+        chunks_retrieved: int,
+        search_mode: str,
+    ) -> dict[str, Any]:
+        """Build a standardized retrieval timing payload in milliseconds."""
+        total_retrieval_ms = max(
+            0.0, (time.perf_counter() - t_retrieval_start) * 1000.0
+        )
+        return {
+            "dense_retrieval_ms": max(0.0, dense_retrieval_ms),
+            "lexical_retrieval_ms": max(0.0, lexical_retrieval_ms),
+            "rerank_ms": max(0.0, rerank_ms),
+            "total_retrieval_ms": total_retrieval_ms,
+            "chunks_retrieved": chunks_retrieved,
+            "search_mode": search_mode,
+        }
+
+    async def search_with_metrics(
         self,
         workspace_id: uuid.UUID,
         query: str,
@@ -139,16 +163,26 @@ class HybridSearchService:
         score_threshold: float | None = None,
         *,
         session: AsyncSession | None = None,
-    ) -> list[dict[str, Any]]:
-        """Execute workspace-scoped retrieval in hybrid, semantic, or lexical mode."""
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Execute workspace-scoped retrieval and return ranked chunks plus timing metrics."""
         active_session = self._resolve_session(session)
         resolved_mode = self._resolve_mode(search_mode)
+        t_retrieval_start = time.perf_counter()
+
         if top_k <= 0:
-            return []
+            return [], self._build_retrieval_metrics(
+                dense_retrieval_ms=0.0,
+                lexical_retrieval_ms=0.0,
+                rerank_ms=0.0,
+                t_retrieval_start=t_retrieval_start,
+                chunks_retrieved=0,
+                search_mode=resolved_mode,
+            )
 
         threshold = 0.0 if score_threshold is None else float(score_threshold)
 
         if resolved_mode == "semantic":
+            t_dense_start = time.perf_counter()
             dense_results = await self.vector_search_service.similarity_search(
                 session=active_session,
                 workspace_id=workspace_id,
@@ -156,7 +190,8 @@ class HybridSearchService:
                 top_k=top_k,
                 score_threshold=threshold,
             )
-            return [
+            dense_retrieval_ms = (time.perf_counter() - t_dense_start) * 1000.0
+            formatted_semantic = [
                 {
                     "chunk_id": item.chunk_id,
                     "document_id": item.document_id,
@@ -175,6 +210,14 @@ class HybridSearchService:
                 }
                 for rank, item in enumerate(dense_results[:top_k], start=1)
             ]
+            return formatted_semantic, self._build_retrieval_metrics(
+                dense_retrieval_ms=dense_retrieval_ms,
+                lexical_retrieval_ms=0.0,
+                rerank_ms=0.0,
+                t_retrieval_start=t_retrieval_start,
+                chunks_retrieved=len(formatted_semantic),
+                search_mode=resolved_mode,
+            )
 
         await self._ensure_workspace_exists(active_session, workspace_id)
         chunks, chunk_map, doc_names = await self._fetch_workspace_chunks(
@@ -183,42 +226,56 @@ class HybridSearchService:
         )
 
         if resolved_mode == "lexical":
+            t_lexical_start = time.perf_counter()
             lexical_ranked = self.lexical_search_service.rank_chunks(
                 query=query,
                 chunks=chunks,
                 top_k=top_k,
             )
-            if not lexical_ranked:
-                return []
-
-            max_bm25 = lexical_ranked[0][1]
+            lexical_retrieval_ms = (time.perf_counter() - t_lexical_start) * 1000.0
             formatted_lexical: list[dict[str, Any]] = []
-            for rank, (chunk, bm25_score) in enumerate(lexical_ranked[:top_k], start=1):
-                normalized = min(1.0, bm25_score / max_bm25) if max_bm25 > 0.0 else 0.0
-                if threshold > 0.0 and normalized < threshold:
-                    continue
-                formatted_lexical.append(
-                    {
-                        "chunk_id": chunk.id,
-                        "document_id": chunk.document_id,
-                        "document_name": self._resolve_document_name(chunk, doc_names),
-                        "chunk_index": chunk.chunk_index,
-                        "content": chunk.content,
-                        "metadata_json": chunk.metadata_json,
-                        "similarity_score": normalized,
-                        "combined_score": normalized,
-                        "normalized_score": normalized,
-                        "dense_score": None,
-                        "lexical_score": float(bm25_score),
-                        "dense_rank": None,
-                        "lexical_rank": rank,
-                        "match_type": "lexical",
-                    }
-                )
-            return formatted_lexical
+            if lexical_ranked:
+                max_bm25 = lexical_ranked[0][1]
+                for rank, (chunk, bm25_score) in enumerate(
+                    lexical_ranked[:top_k], start=1
+                ):
+                    normalized = (
+                        min(1.0, bm25_score / max_bm25) if max_bm25 > 0.0 else 0.0
+                    )
+                    if threshold > 0.0 and normalized < threshold:
+                        continue
+                    formatted_lexical.append(
+                        {
+                            "chunk_id": chunk.id,
+                            "document_id": chunk.document_id,
+                            "document_name": self._resolve_document_name(
+                                chunk, doc_names
+                            ),
+                            "chunk_index": chunk.chunk_index,
+                            "content": chunk.content,
+                            "metadata_json": chunk.metadata_json,
+                            "similarity_score": normalized,
+                            "combined_score": normalized,
+                            "normalized_score": normalized,
+                            "dense_score": None,
+                            "lexical_score": float(bm25_score),
+                            "dense_rank": None,
+                            "lexical_rank": rank,
+                            "match_type": "lexical",
+                        }
+                    )
+            return formatted_lexical, self._build_retrieval_metrics(
+                dense_retrieval_ms=0.0,
+                lexical_retrieval_ms=lexical_retrieval_ms,
+                rerank_ms=0.0,
+                t_retrieval_start=t_retrieval_start,
+                chunks_retrieved=len(formatted_lexical),
+                search_mode=resolved_mode,
+            )
 
         # Hybrid mode: retrieve candidate pools from both dense and lexical passes, then fuse via RRF
         candidate_k = top_k * 2
+        t_dense_start = time.perf_counter()
         dense_search_results = await self.vector_search_service.similarity_search(
             session=active_session,
             workspace_id=workspace_id,
@@ -226,6 +283,7 @@ class HybridSearchService:
             top_k=candidate_k,
             score_threshold=threshold,
         )
+        dense_retrieval_ms = (time.perf_counter() - t_dense_start) * 1000.0
         for item in dense_search_results:
             doc_names.setdefault(item.document_id, item.document_name)
 
@@ -234,12 +292,15 @@ class HybridSearchService:
             for item in dense_search_results
         ]
 
+        t_lexical_start = time.perf_counter()
         lexical_tuples = self.lexical_search_service.rank_chunks(
             query=query,
             chunks=chunks,
             top_k=candidate_k,
         )
+        lexical_retrieval_ms = (time.perf_counter() - t_lexical_start) * 1000.0
 
+        t_rerank_start = time.perf_counter()
         fused_results = self.rerank_service.fuse_rankings(
             dense_results=dense_tuples,
             lexical_results=lexical_tuples,
@@ -248,6 +309,7 @@ class HybridSearchService:
             lexical_weight=self.settings.lexical_weight,
             top_k=top_k,
         )
+        rerank_ms = (time.perf_counter() - t_rerank_start) * 1000.0
 
         formatted_hybrid: list[dict[str, Any]] = []
         for entry in fused_results:
@@ -273,4 +335,32 @@ class HybridSearchService:
                     "match_type": entry["match_type"],
                 }
             )
-        return formatted_hybrid
+        return formatted_hybrid, self._build_retrieval_metrics(
+            dense_retrieval_ms=dense_retrieval_ms,
+            lexical_retrieval_ms=lexical_retrieval_ms,
+            rerank_ms=rerank_ms,
+            t_retrieval_start=t_retrieval_start,
+            chunks_retrieved=len(formatted_hybrid),
+            search_mode=resolved_mode,
+        )
+
+    async def search(
+        self,
+        workspace_id: uuid.UUID,
+        query: str,
+        top_k: int = 5,
+        search_mode: str | None = None,
+        score_threshold: float | None = None,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute workspace-scoped retrieval in hybrid, semantic, or lexical mode."""
+        chunks, _ = await self.search_with_metrics(
+            workspace_id=workspace_id,
+            query=query,
+            top_k=top_k,
+            search_mode=search_mode,
+            score_threshold=score_threshold,
+            session=session,
+        )
+        return chunks

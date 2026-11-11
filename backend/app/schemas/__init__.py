@@ -10,6 +10,7 @@ from app.schemas.chat import (
     UsageInfo,
 )
 from app.schemas.conversation import (
+    ChatMessageDetail,
     ChatMessageRead,
     ConversationCreate,
     ConversationDetailRead,
@@ -28,6 +29,7 @@ from app.schemas.document import (
     DocumentResponse,
 )
 from app.schemas.rag import (
+    RAGMetrics,
     RAGQueryRequest,
     RAGResponse,
     RAGSourceCitation,
@@ -48,6 +50,7 @@ __all__ = [
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatMessage",
+    "ChatMessageDetail",
     "ChatMessageRead",
     "ConversationCreate",
     "ConversationDetailRead",
@@ -63,6 +66,7 @@ __all__ = [
     "DocumentRead",
     "DocumentResponse",
     "ErrorResponse",
+    "RAGMetrics",
     "RAGQueryRequest",
     "RAGResponse",
     "RAGSourceCitation",

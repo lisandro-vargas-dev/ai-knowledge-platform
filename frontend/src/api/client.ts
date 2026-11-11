@@ -3,6 +3,7 @@ import type {
   ChatCompletionRequest,
   ChatCompletionResponse,
   HealthResponse,
+  RAGMetrics,
   RAGQueryRequest,
   RAGSourceCitation,
   StreamRAGOptions,
@@ -199,6 +200,18 @@ export function parseSSEFrame(rawFrame: string): ParsedSSEFrame | null {
 function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
   const parsed = parseSSEFrame(rawFrame);
   if (!parsed) {
+    return;
+  }
+
+  if (parsed.event === 'metrics') {
+    try {
+      const parsedMetrics = JSON.parse(parsed.data) as RAGMetrics;
+      if (parsedMetrics && typeof parsedMetrics === 'object') {
+        options.onMetrics?.(parsedMetrics);
+      }
+    } catch (err) {
+      console.warn('Failed to parse SSE metrics payload:', err);
+    }
     return;
   }
 

@@ -68,6 +68,22 @@ export interface StreamDoneMeta {
   finish_reason: string;
 }
 
+export interface RAGMetrics {
+  dense_retrieval_ms: number;
+  lexical_retrieval_ms: number;
+  rerank_ms: number;
+  total_retrieval_ms: number;
+  ttft_ms: number;
+  llm_generation_ms: number;
+  total_duration_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  tokens_per_second: number;
+  chunks_retrieved: number;
+  search_mode: 'hybrid' | 'semantic' | 'lexical' | string;
+}
+
 export interface StreamRAGOptions {
   conversation_id?: string | null;
   top_k?: number;
@@ -80,9 +96,12 @@ export interface StreamRAGOptions {
   onConversationId?: (conversationId: string) => void;
   onSources?: (sources: RAGSourceCitation[]) => void;
   onToken?: (token: string) => void;
+  onMetrics?: (metrics: RAGMetrics) => void;
   onDone?: (meta: StreamDoneMeta) => void;
   onError?: (error: string) => void;
 }
+
+export type StreamCallbacks = StreamRAGOptions;
 
 export interface WorkspaceItem {
   id: string;
@@ -107,6 +126,7 @@ export interface UIMessage {
   model?: string;
   usage?: UsageInfo | null;
   sources?: RAGSourceCitation[];
+  metrics?: RAGMetrics | null;
   isStreaming?: boolean;
 }
 

@@ -442,8 +442,9 @@ class TestRAGStreamingEndpoint:
             raw_body = (await response.aread()).decode("utf-8")
 
         events = _parse_sse_events(raw_body)
-        assert len(events) >= 3
+        assert len(events) >= 4
         assert events[0][0] == "sources"
+        assert events[-2][0] == "metrics"
         assert events[-1] == ("done", {"finish_reason": "stop"})
 
         sources = events[0][1]["sources"]
@@ -453,7 +454,7 @@ class TestRAGStreamingEndpoint:
         assert uuid.UUID(sources[0]["chunk_id"])
         assert uuid.UUID(sources[0]["document_id"])
 
-        token_events = events[1:-1]
+        token_events = events[1:-2]
         assert all(name == "token" for name, _ in token_events)
         combined_answer = "".join(payload["token"] for _, payload in token_events)
         assert combined_answer == "According to [Source 1], Mars has Olympus Mons."

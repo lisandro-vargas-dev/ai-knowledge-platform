@@ -75,7 +75,10 @@ export function useChat() {
   const conversationsListSeqRef = useRef<number>(0);
 
   const totalTokensUsed = useMemo(() => {
-    return messages.reduce((acc, msg) => acc + (msg.usage?.total_tokens ?? 0), 0);
+    return messages.reduce(
+      (acc, msg) => acc + (msg.usage?.total_tokens ?? msg.metrics?.total_tokens ?? 0),
+      0,
+    );
   }, [messages]);
 
   const activeModel = useMemo(() => {
@@ -184,6 +187,7 @@ export function useChat() {
             content: msg.content,
             createdAt: msg.created_at,
             sources: msg.citations && msg.citations.length > 0 ? msg.citations : undefined,
+            metrics: msg.metrics ?? undefined,
           }));
         setMessages(hydratedMessages);
       } catch (err) {
@@ -350,6 +354,14 @@ export function useChat() {
               prev.map((msg) =>
                 msg.id === assistantId ? { ...msg, content: msg.content + token } : msg,
               ),
+            );
+          },
+          onMetrics: (metrics) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            setMessages((prev) =>
+              prev.map((msg) => (msg.id === assistantId ? { ...msg, metrics } : msg)),
             );
           },
           onDone: () => {

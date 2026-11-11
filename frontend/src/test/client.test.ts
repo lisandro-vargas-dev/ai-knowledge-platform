@@ -405,5 +405,96 @@ describe('API Client & Error Handling', () => {
         }),
       );
     });
+
+    it('invokes onMetrics when backend emits an SSE metrics event before done', async () => {
+      const encoder = new TextEncoder();
+      const sampleMetrics = {
+        dense_retrieval_ms: 12.5,
+        lexical_retrieval_ms: 4.1,
+        rerank_ms: 0.8,
+        total_retrieval_ms: 18.0,
+        ttft_ms: 35.2,
+        llm_generation_ms: 150.0,
+        total_duration_ms: 185.2,
+        prompt_tokens: 120,
+        completion_tokens: 30,
+        total_tokens: 150,
+        tokens_per_second: 200.0,
+        chunks_retrieved: 3,
+        search_mode: 'hybrid',
+      };
+
+      const fullStream = [
+        'event: token\ndata: {"token":"Grounded answer"}\n\n',
+        `event: metrics\ndata: ${JSON.stringify(sampleMetrics)}\n\n`,
+        'event: done\ndata: {"finish_reason":"stop"}\n\n',
+      ].join('');
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(fullStream));
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const receivedMetrics: unknown[] = [];
+      const doneCalls: unknown[] = [];
+      const errors: string[] = [];
+
+      await streamRAGResponse('ws-123', 'Telemetry check', {
+        onMetrics: (m) => receivedMetrics.push(m),
+        onDone: (meta) => doneCalls.push(meta),
+        onError: (err) => errors.push(err),
+      });
+
+      expect(receivedMetrics).toEqual([sampleMetrics]);
+      expect(doneCalls).toEqual([{ finish_reason: 'stop' }]);
+      expect(errors).toEqual([]);
+    });
+
+    it('logs warning and ignores malformed SSE metrics payload without breaking stream', async () => {
+      const encoder = new TextEncoder();
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const fullStream = [
+        'event: token\ndata: {"token":"Hello"}\n\n',
+        'event: metrics\ndata: {broken-json\n\n',
+        'event: done\ndata: {"finish_reason":"stop"}\n\n',
+      ].join('');
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(fullStream));
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: stream,
+      });
+
+      const receivedMetrics: unknown[] = [];
+      const doneCalls: unknown[] = [];
+      const errors: string[] = [];
+
+      await streamRAGResponse('ws-123', 'Malformed metrics test', {
+        onMetrics: (m) => receivedMetrics.push(m),
+        onDone: (meta) => doneCalls.push(meta),
+        onError: (err) => errors.push(err),
+      });
+
+      expect(receivedMetrics).toEqual([]);
+      expect(doneCalls).toEqual([{ finish_reason: 'stop' }]);
+      expect(errors).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      warnSpy.mockRestore();
+    });
   });
 });

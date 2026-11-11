@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from typing import Any, Optional
@@ -26,7 +27,12 @@ from app.exceptions import LLMError
 from app.llm_client import OpenAIClient
 from app.models.workspace import Workspace
 from app.schemas.chat import ChatCompletionRequest, ChatMessage
-from app.schemas.rag import RAGQueryRequest, RAGResponse, RAGSourceCitation
+from app.schemas.rag import (
+    RAGMetrics,
+    RAGQueryRequest,
+    RAGResponse,
+    RAGSourceCitation,
+)
 from app.services import conversation_service
 from app.services.hybrid_search_service import ALLOWED_SEARCH_MODES, HybridSearchService
 from app.services.vector_search_service import SearchResult, VectorSearchService
@@ -276,6 +282,124 @@ class RAGService:
             )
         return citations
 
+    @staticmethod
+    def _estimate_prompt_tokens(messages: Sequence[ChatMessage]) -> int:
+        """Estimate total tokens across all prompt messages."""
+        return sum(estimate_tokens(msg.content) for msg in messages)
+
+    @staticmethod
+    def _build_rag_metrics(
+        *,
+        retrieval_metrics: dict[str, Any] | None,
+        chunks_retrieved: int,
+        search_mode: str,
+        ttft_ms: float,
+        llm_generation_ms: float,
+        total_duration_ms: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> RAGMetrics:
+        """Assemble validated RAGMetrics telemetry payload."""
+        ret = retrieval_metrics or {}
+        safe_prompt = max(0, int(prompt_tokens))
+        safe_completion = max(0, int(completion_tokens))
+        safe_gen_ms = max(0.0, float(llm_generation_ms))
+        tokens_per_second = (
+            (safe_completion / (safe_gen_ms / 1000.0)) if safe_gen_ms > 0.0 else 0.0
+        )
+        return RAGMetrics(
+            dense_retrieval_ms=max(0.0, float(ret.get("dense_retrieval_ms", 0.0))),
+            lexical_retrieval_ms=max(0.0, float(ret.get("lexical_retrieval_ms", 0.0))),
+            rerank_ms=max(0.0, float(ret.get("rerank_ms", 0.0))),
+            total_retrieval_ms=max(0.0, float(ret.get("total_retrieval_ms", 0.0))),
+            ttft_ms=max(0.0, float(ttft_ms)),
+            llm_generation_ms=safe_gen_ms,
+            total_duration_ms=max(0.0, float(total_duration_ms)),
+            prompt_tokens=safe_prompt,
+            completion_tokens=safe_completion,
+            total_tokens=safe_prompt + safe_completion,
+            tokens_per_second=max(0.0, tokens_per_second),
+            chunks_retrieved=max(0, int(chunks_retrieved)),
+            search_mode=str(ret.get("search_mode", search_mode)),
+        )
+
+    async def _retrieve_chunks_with_metrics(
+        self,
+        *,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        query: str,
+        top_k: int,
+        search_mode: str,
+        score_threshold: float,
+    ) -> tuple[list[SearchResult], dict[str, Any]]:
+        """Execute hybrid retrieval and return normalized chunks plus timing metrics."""
+        if hasattr(self.hybrid_search_service, "search_with_metrics"):
+            retrieved_raw, retrieval_metrics = (
+                await self.hybrid_search_service.search_with_metrics(
+                    workspace_id=workspace_id,
+                    query=query,
+                    top_k=top_k,
+                    search_mode=search_mode,
+                    score_threshold=score_threshold,
+                    session=session,
+                )
+            )
+        else:
+            t_start = time.perf_counter()
+            retrieved_raw = await self.hybrid_search_service.search(
+                workspace_id=workspace_id,
+                query=query,
+                top_k=top_k,
+                search_mode=search_mode,
+                score_threshold=score_threshold,
+                session=session,
+            )
+            retrieval_metrics = {
+                "dense_retrieval_ms": 0.0,
+                "lexical_retrieval_ms": 0.0,
+                "rerank_ms": 0.0,
+                "total_retrieval_ms": max(0.0, (time.perf_counter() - t_start) * 1000.0),
+                "chunks_retrieved": len(retrieved_raw),
+                "search_mode": search_mode,
+            }
+        retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
+        return retrieved_chunks, retrieval_metrics
+
+    async def prepare_rag_context_with_telemetry(
+        self,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        request: RAGQueryRequest,
+        history: list[dict[str, str]] | None = None,
+        search_mode: str | None = None,
+    ) -> tuple[list[RAGSourceCitation], list[ChatMessage], dict[str, Any]]:
+        """Validate workspace, retrieve matching chunks with timing, and build grounded messages."""
+        workspace = await session.get(Workspace, workspace_id)
+        if workspace is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Workspace '{workspace_id}' not found.",
+            )
+
+        resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
+        retrieved_chunks, retrieval_metrics = await self._retrieve_chunks_with_metrics(
+            session=session,
+            workspace_id=workspace_id,
+            query=request.question,
+            top_k=request.top_k,
+            search_mode=resolved_mode,
+            score_threshold=request.score_threshold,
+        )
+
+        messages = self.build_grounded_prompt(
+            request.question,
+            retrieved_chunks,
+            history=history,
+        )
+        sources = self._to_citations(retrieved_chunks)
+        return sources, messages, retrieval_metrics
+
     async def prepare_rag_context(
         self,
         session: AsyncSession,
@@ -285,33 +409,16 @@ class RAGService:
         search_mode: str | None = None,
     ) -> tuple[list[RAGSourceCitation], list[ChatMessage]]:
         """Validate workspace, retrieve matching chunks, and build grounded messages."""
-        workspace = await session.get(Workspace, workspace_id)
-        if workspace is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Workspace '{workspace_id}' not found.",
-            )
-
-        resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
-        retrieved_raw = await self.hybrid_search_service.search(
-            workspace_id=workspace_id,
-            query=request.question,
-            top_k=request.top_k,
-            search_mode=resolved_mode,
-            score_threshold=request.score_threshold,
+        sources, messages, _ = await self.prepare_rag_context_with_telemetry(
             session=session,
-        )
-        retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
-
-        messages = self.build_grounded_prompt(
-            request.question,
-            retrieved_chunks,
+            workspace_id=workspace_id,
+            request=request,
             history=history,
+            search_mode=search_mode,
         )
-        sources = self._to_citations(retrieved_chunks)
         return sources, messages
 
-    async def prepare_rag_stream(
+    async def prepare_rag_stream_with_telemetry(
         self,
         session: AsyncSession,
         workspace_id: uuid.UUID,
@@ -322,8 +429,11 @@ class RAGService:
         list[RAGSourceCitation],
         list[ChatMessage],
         async_sessionmaker[AsyncSession],
+        dict[str, Any],
+        float,
     ]:
-        """Prepare conversation memory, persist user message, and retrieve RAG context."""
+        """Prepare conversation memory, persist user message, and retrieve RAG context with telemetry."""
+        t_pipeline_start = time.perf_counter()
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -356,15 +466,14 @@ class RAGService:
             )
 
         resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
-        retrieved_raw = await self.hybrid_search_service.search(
+        retrieved_chunks, retrieval_metrics = await self._retrieve_chunks_with_metrics(
+            session=session,
             workspace_id=workspace_id,
             query=request.question,
             top_k=request.top_k,
             search_mode=resolved_mode,
             score_threshold=request.score_threshold,
-            session=session,
         )
-        retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
 
         if conversation is None:
             conversation = await conversation_service.create_conversation(
@@ -389,7 +498,42 @@ class RAGService:
         )
         sources = self._to_citations(retrieved_chunks)
         session_factory = _resolve_session_factory(session)
-        return conversation.id, sources, messages, session_factory
+        return (
+            conversation.id,
+            sources,
+            messages,
+            session_factory,
+            retrieval_metrics,
+            t_pipeline_start,
+        )
+
+    async def prepare_rag_stream(
+        self,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        request: RAGQueryRequest,
+        search_mode: str | None = None,
+    ) -> tuple[
+        uuid.UUID,
+        list[RAGSourceCitation],
+        list[ChatMessage],
+        async_sessionmaker[AsyncSession],
+    ]:
+        """Prepare conversation memory, persist user message, and retrieve RAG context."""
+        (
+            conversation_id,
+            sources,
+            messages,
+            session_factory,
+            _,
+            _,
+        ) = await self.prepare_rag_stream_with_telemetry(
+            session=session,
+            workspace_id=workspace_id,
+            request=request,
+            search_mode=search_mode,
+        )
+        return conversation_id, sources, messages, session_factory
 
     def _build_chat_request(
         self,
@@ -412,6 +556,7 @@ class RAGService:
         search_mode: str | None = None,
     ) -> RAGResponse:
         """Execute the end-to-end RAG pipeline for a workspace."""
+        t_pipeline_start = time.perf_counter()
         history: list[dict[str, str]] | None = None
         if request.conversation_id is not None:
             conversation = await conversation_service.get_conversation(
@@ -435,18 +580,50 @@ class RAGService:
                 limit=self.settings.chat_memory_window_size,
             )
 
-        sources, messages = await self.prepare_rag_context(
-            session=session,
-            workspace_id=workspace_id,
-            request=request,
-            history=history,
-            search_mode=search_mode,
+        sources, messages, retrieval_metrics = (
+            await self.prepare_rag_context_with_telemetry(
+                session=session,
+                workspace_id=workspace_id,
+                request=request,
+                history=history,
+                search_mode=search_mode,
+            )
         )
         chat_request = self._build_chat_request(messages, request)
+        t_llm_start = time.perf_counter()
         chat_response = await self.chat_service.complete(chat_request)
+        t_llm_end = time.perf_counter()
+
+        llm_generation_ms = max(0.0, (t_llm_end - t_llm_start) * 1000.0)
+        total_duration_ms = max(0.0, (t_llm_end - t_pipeline_start) * 1000.0)
+        prompt_tokens = (
+            chat_response.usage.prompt_tokens
+            if chat_response.usage is not None
+            else self._estimate_prompt_tokens(messages)
+        )
+        completion_tokens = (
+            chat_response.usage.completion_tokens
+            if chat_response.usage is not None
+            else estimate_tokens(chat_response.message)
+        )
+        resolved_mode = str(
+            retrieval_metrics.get("search_mode")
+            or self._resolve_search_mode(request, search_mode=search_mode)
+        )
+        rag_metrics = self._build_rag_metrics(
+            retrieval_metrics=retrieval_metrics,
+            chunks_retrieved=len(sources),
+            search_mode=resolved_mode,
+            ttft_ms=total_duration_ms,
+            llm_generation_ms=llm_generation_ms,
+            total_duration_ms=total_duration_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
 
         if request.conversation_id is not None:
             citations_payload = [source.model_dump(mode="json") for source in sources]
+            metrics_payload = rag_metrics.model_dump(mode="json")
             await conversation_service.save_message(
                 db=session,
                 conversation_id=request.conversation_id,
@@ -459,6 +636,7 @@ class RAGService:
                 role="assistant",
                 content=chat_response.message,
                 citations=citations_payload or None,
+                metrics=metrics_payload,
             )
             await conversation_service.auto_title_conversation(
                 db=session,
@@ -472,6 +650,7 @@ class RAGService:
             model=chat_response.model,
             usage=chat_response.usage,
             context_found=len(sources) > 0,
+            metrics=rag_metrics,
         )
 
     async def _persist_stream_completion(
@@ -481,8 +660,9 @@ class RAGService:
         assistant_content: str,
         citations_payload: list[dict[str, Any]],
         user_prompt: str | None,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
-        """Persist assistant response, citations, and auto-title in an isolated session."""
+        """Persist assistant response, citations, metrics, and auto-title in an isolated session."""
         isolated_session = session_factory()
         try:
             await conversation_service.save_message(
@@ -491,6 +671,7 @@ class RAGService:
                 role="assistant",
                 content=assistant_content,
                 citations=citations_payload or None,
+                metrics=metrics,
             )
             if user_prompt:
                 await conversation_service.auto_title_conversation(
@@ -524,30 +705,73 @@ class RAGService:
         conversation_id: uuid.UUID | None = None,
         user_prompt: str | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        retrieval_metrics: dict[str, Any] | None = None,
+        pipeline_start: float | None = None,
     ) -> AsyncGenerator[str, None]:
-        """Yield SSE frames for pre-retrieved RAG sources and streamed LLM tokens."""
+        """Yield SSE frames for pre-retrieved RAG sources, streamed LLM tokens, and telemetry metrics."""
         token_stream: Any = None
+        t_pipeline_start = (
+            pipeline_start if pipeline_start is not None else time.perf_counter()
+        )
+        prompt_tokens = self._estimate_prompt_tokens(messages)
+        resolved_mode = str(
+            (retrieval_metrics or {}).get("search_mode")
+            or self._resolve_search_mode(request)
+        )
         try:
             sources_payload = [source.model_dump(mode="json") for source in sources]
             yield _format_sse_event("sources", {"sources": sources_payload})
 
             chat_request = self._build_chat_request(messages, request)
             accumulated_tokens: list[str] = []
+            token_count = 0
+            t_first_token: float | None = None
             token_stream = self.chat_service.stream(chat_request)
             async for token in token_stream:
+                if t_first_token is None:
+                    t_first_token = time.perf_counter()
+                token_count += 1
                 accumulated_tokens.append(token)
                 yield _format_sse_event("token", {"token": token})
+
+            t_stream_end = time.perf_counter()
+            full_response = "".join(accumulated_tokens)
+            ttft_ms = (
+                (t_first_token - t_pipeline_start) * 1000.0
+                if t_first_token is not None
+                else 0.0
+            )
+            llm_generation_ms = (
+                (t_stream_end - t_first_token) * 1000.0
+                if t_first_token is not None
+                else 0.0
+            )
+            total_duration_ms = (t_stream_end - t_pipeline_start) * 1000.0
+            completion_tokens = max(token_count, estimate_tokens(full_response))
+            rag_metrics = self._build_rag_metrics(
+                retrieval_metrics=retrieval_metrics,
+                chunks_retrieved=len(sources),
+                search_mode=resolved_mode,
+                ttft_ms=ttft_ms,
+                llm_generation_ms=llm_generation_ms,
+                total_duration_ms=total_duration_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+            metrics_payload = rag_metrics.model_dump(mode="json")
 
             if conversation_id is not None:
                 factory = session_factory or get_session_factory()
                 await self._persist_stream_completion(
                     session_factory=factory,
                     conversation_id=conversation_id,
-                    assistant_content="".join(accumulated_tokens),
+                    assistant_content=full_response,
                     citations_payload=sources_payload,
                     user_prompt=user_prompt if user_prompt is not None else request.question,
+                    metrics=metrics_payload,
                 )
 
+            yield _format_sse_event("metrics", metrics_payload)
             yield _format_sse_event("done", {"finish_reason": "stop"})
         except asyncio.CancelledError:
             logger.info(
@@ -589,7 +813,14 @@ class RAGService:
         search_mode: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """Execute retrieval, persist conversation turn, and stream SSE frames."""
-        conversation_id, sources, messages, session_factory = await self.prepare_rag_stream(
+        (
+            conversation_id,
+            sources,
+            messages,
+            session_factory,
+            retrieval_metrics,
+            pipeline_start,
+        ) = await self.prepare_rag_stream_with_telemetry(
             session=session,
             workspace_id=workspace_id,
             request=request,
@@ -602,6 +833,8 @@ class RAGService:
             conversation_id=conversation_id,
             user_prompt=request.question,
             session_factory=session_factory,
+            retrieval_metrics=retrieval_metrics,
+            pipeline_start=pipeline_start,
         )
         try:
             async for frame in events:
