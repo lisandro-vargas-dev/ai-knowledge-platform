@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.chat_service import ChatService
-from app.config import Settings, get_settings
+from app.config import get_settings
 from app.db.session import dispose_engine
 from app.dependencies import get_current_active_user
 from app.exceptions import (

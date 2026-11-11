@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   createChatCompletion,
@@ -71,8 +71,19 @@ export function useChat() {
   const [isLoadingConversations, setIsLoadingConversations] = useState<boolean>(false);
   const [isLoadingConversation, setIsLoadingConversation] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const getConversationAbortRef = useRef<AbortController | null>(null);
   const conversationLoadSeqRef = useRef<number>(0);
   const conversationsListSeqRef = useRef<number>(0);
+  const workspacesListSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      getConversationAbortRef.current?.abort();
+      getConversationAbortRef.current = null;
+    };
+  }, []);
 
   const totalTokensUsed = useMemo(() => {
     return messages.reduce(
@@ -94,9 +105,10 @@ export function useChat() {
   }, [messages, settings.model]);
 
   const refreshWorkspaces = useCallback(async () => {
+    const seq = ++workspacesListSeqRef.current;
     try {
       const response = await listWorkspaces();
-      if (response && Array.isArray(response.items)) {
+      if (seq === workspacesListSeqRef.current && response && Array.isArray(response.items)) {
         setWorkspaces(response.items);
       }
     } catch {
@@ -135,6 +147,8 @@ export function useChat() {
 
   const startNewChat = useCallback(() => {
     conversationLoadSeqRef.current += 1;
+    getConversationAbortRef.current?.abort();
+    getConversationAbortRef.current = null;
     stopGeneration();
     setIsLoadingConversation(false);
     setMessages([]);
@@ -147,6 +161,8 @@ export function useChat() {
     (workspaceId: string) => {
       if (workspaceId !== selectedWorkspaceId) {
         conversationLoadSeqRef.current += 1;
+        getConversationAbortRef.current?.abort();
+        getConversationAbortRef.current = null;
         stopGeneration();
         setIsLoadingConversation(false);
         setMessages([]);
@@ -163,14 +179,17 @@ export function useChat() {
   const loadConversation = useCallback(
     async (conversationId: string) => {
       const seq = ++conversationLoadSeqRef.current;
+      getConversationAbortRef.current?.abort();
+      const controller = new AbortController();
+      getConversationAbortRef.current = controller;
       stopGeneration();
       setIsLoadingConversation(true);
       setError(null);
       setLastFailedInput(null);
 
       try {
-        const detail = await apiGetConversation(conversationId);
-        if (seq !== conversationLoadSeqRef.current) {
+        const detail = await apiGetConversation(conversationId, controller.signal);
+        if (controller.signal.aborted || seq !== conversationLoadSeqRef.current) {
           return;
         }
         setActiveConversationId(detail.id);
@@ -191,7 +210,11 @@ export function useChat() {
           }));
         setMessages(hydratedMessages);
       } catch (err) {
-        if (seq !== conversationLoadSeqRef.current) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          seq !== conversationLoadSeqRef.current
+        ) {
           return;
         }
         const apiErr =
@@ -200,7 +223,10 @@ export function useChat() {
             : new ApiError(0, 'Failed to load conversation', err instanceof Error ? err.message : String(err));
         setError(apiErr);
       } finally {
-        if (seq === conversationLoadSeqRef.current) {
+        if (getConversationAbortRef.current === controller) {
+          getConversationAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && seq === conversationLoadSeqRef.current) {
           setIsLoadingConversation(false);
         }
       }
@@ -511,6 +537,9 @@ export function useChat() {
   const resetSessionData = useCallback(() => {
     conversationLoadSeqRef.current += 1;
     conversationsListSeqRef.current += 1;
+    workspacesListSeqRef.current += 1;
+    getConversationAbortRef.current?.abort();
+    getConversationAbortRef.current = null;
     stopGeneration();
     setIsLoadingConversation(false);
     setIsLoadingConversations(false);

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import AsyncGenerator
 
+import anyio
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -71,5 +72,6 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
             await session.commit()
         except BaseException:
             if session.in_transaction():
-                await session.rollback()
+                with anyio.CancelScope(shield=True):
+                    await session.rollback()
             raise

@@ -356,3 +356,32 @@ class TestRAGStreamingTelemetry:
 
         conv_detail = (await async_client.get(f"/conversations/{conv_id}")).json()
         assert conv_detail["messages"][1]["metrics"] == data["metrics"]
+
+    def test_build_rag_metrics_sanitizes_nan_inf_and_negative_values(self) -> None:
+        rag_metrics = RAGService._build_rag_metrics(
+            retrieval_metrics={
+                "dense_retrieval_ms": float("nan"),
+                "lexical_retrieval_ms": -4.5,
+                "rerank_ms": float("inf"),
+                "total_retrieval_ms": -1.0,
+                "search_mode": "hybrid",
+            },
+            chunks_retrieved=2,
+            search_mode="hybrid",
+            ttft_ms=float("nan"),
+            llm_generation_ms=1e-12,
+            total_duration_ms=float("inf"),
+            prompt_tokens=-5,
+            completion_tokens=10,
+        )
+        dumped = rag_metrics.model_dump(mode="json")
+        serialized = json.dumps(dumped, allow_nan=False)
+        assert serialized
+        assert dumped["dense_retrieval_ms"] == 0.0
+        assert dumped["lexical_retrieval_ms"] == 0.0
+        assert dumped["rerank_ms"] == 0.0
+        assert dumped["total_retrieval_ms"] == 0.0
+        assert dumped["ttft_ms"] == 0.0
+        assert dumped["total_duration_ms"] == 0.0
+        assert dumped["prompt_tokens"] == 0
+        assert dumped["tokens_per_second"] >= 0.0

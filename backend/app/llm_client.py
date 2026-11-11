@@ -15,6 +15,7 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import anyio
 import openai
 from openai.types.chat import ChatCompletion
 
@@ -190,9 +191,10 @@ class OpenAIClient:
             if stream is not None:
                 close_fn = getattr(stream, "close", None)
                 if callable(close_fn):
-                    try:
-                        close_res = close_fn()
-                        if inspect.isawaitable(close_res):
-                            await close_res
-                    except Exception:
-                        logger.debug("Ignoring error closing upstream stream", exc_info=True)
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            close_res = close_fn()
+                            if inspect.isawaitable(close_res):
+                                await close_res
+                        except Exception:
+                            logger.debug("Ignoring error closing upstream stream", exc_info=True)

@@ -9,11 +9,21 @@ import type {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
+function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await apiFetch(`${API_BASE_URL}${path}`, init);
   } catch (err) {
+    if (isAbortError(err, init?.signal)) {
+      throw err;
+    }
     throw new ApiError(
       0,
       'Failed to connect to backend service',
@@ -43,6 +53,7 @@ export async function listConversations(
   workspaceId?: string,
   limit = 50,
   offset = 0,
+  signal?: AbortSignal,
 ): Promise<Conversation[]> {
   const params = new URLSearchParams({
     limit: String(limit),
@@ -51,12 +62,19 @@ export async function listConversations(
   if (workspaceId) {
     params.set('workspace_id', workspaceId);
   }
-  return requestJson<Conversation[]>(`/conversations?${params.toString()}`);
+  return requestJson<Conversation[]>(
+    `/conversations?${params.toString()}`,
+    signal ? { signal } : undefined,
+  );
 }
 
-export async function getConversation(conversationId: string): Promise<ConversationDetail> {
+export async function getConversation(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<ConversationDetail> {
   return requestJson<ConversationDetail>(
     `/conversations/${encodeURIComponent(conversationId)}`,
+    signal ? { signal } : undefined,
   );
 }
 

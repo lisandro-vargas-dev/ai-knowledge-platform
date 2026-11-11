@@ -151,4 +151,19 @@ describe('conversationApi client', () => {
 
     await expect(listConversations()).rejects.toBeInstanceOf(ApiError);
   });
+
+  it('forwards AbortSignal in getConversation and preserves AbortError', async () => {
+    const controller = new AbortController();
+    globalThis.fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+    controller.abort();
+
+    await expect(getConversation('conv-1', controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/conversations/conv-1', {
+      signal: controller.signal,
+    });
+  });
 });

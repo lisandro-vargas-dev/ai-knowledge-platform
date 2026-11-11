@@ -635,3 +635,91 @@ class TestRAGStreamingMemory:
             ("assistant", "D" * 180),
             ("user", "Newest question"),
         ]
+
+    async def test_asgi_mid_stream_disconnect_completes_async_cleanup_without_warnings(
+        self,
+        async_client: AsyncClient,
+    ) -> None:
+        """Async upstream cleanup inside finally blocks must complete even under anyio cancellation."""
+        from types import SimpleNamespace
+        from app.llm_client import OpenAIClient
+
+        workspace_id = await self._create_workspace_with_doc(async_client)
+
+        class _FakeUpstreamStream:
+            def __init__(self) -> None:
+                self.index = 0
+                self.closed = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self.index == 0:
+                    self.index += 1
+                    return SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                delta=SimpleNamespace(content="First token ")
+                            )
+                        ]
+                    )
+                await asyncio.sleep(5)
+                raise StopAsyncIteration
+
+            async def close(self) -> None:
+                await asyncio.sleep(0)
+                self.closed = True
+
+        upstream_stream = _FakeUpstreamStream()
+        mock_sdk = MagicMock()
+        mock_sdk.chat.completions.create = AsyncMock(return_value=upstream_stream)
+        real_rag = RAGService(
+            chat_service=ChatService(OpenAIClient(Settings(_env_file=None), client=mock_sdk)),  # type: ignore[call-arg]
+            settings=Settings(_env_file=None),  # type: ignore[call-arg]
+        )
+        app.dependency_overrides[get_rag_service] = lambda: real_rag
+
+        payload_bytes = json.dumps({"question": "Mid-stream ASGI disconnect"}).encode("utf-8")
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.1"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": f"/workspaces/{workspace_id}/rag/stream",
+            "raw_path": f"/workspaces/{workspace_id}/rag/stream".encode("ascii"),
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload_bytes)).encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        req_sent = False
+        token_sent = asyncio.Event()
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal req_sent
+            if not req_sent:
+                req_sent = True
+                return {"type": "http.request", "body": payload_bytes, "more_body": False}
+            await token_sent.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message: dict[str, Any]) -> None:
+            if (
+                message["type"] == "http.response.body"
+                and b"event: token" in message.get("body", b"")
+            ):
+                token_sent.set()
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", RuntimeWarning)
+            await app(scope, _receive, _send)
+
+        runtime_warnings = [w for w in recorded if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == []
+        assert upstream_stream.closed is True

@@ -34,6 +34,8 @@ describe('MessageItem Security & Citation Resilience', () => {
       '',
       '[JS Link](javascript:alert(1)) and [Data Link](data:text/html,<script>alert(1)</script>)',
       '',
+      '[Entity JS](&#106;avascript:alert(1)) and [Tab JS](java\tscript:alert(1))',
+      '',
       '![Blocked Pixel](https://evil.example/tracker.png)',
       '',
       '[Safe Link](https://example.com/docs)',
@@ -84,8 +86,11 @@ describe('MessageItem Security & Citation Resilience', () => {
     // Unsafe URLs must not render clickable anchor elements
     expect(screen.queryByRole('link', { name: 'JS Link' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Data Link' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Entity JS' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Tab JS' })).toBeNull();
     expect(screen.getByText('JS Link')).toBeInTheDocument();
     expect(screen.getByText('Data Link')).toBeInTheDocument();
+    expect(screen.getByText('Entity JS')).toBeInTheDocument();
 
     // Citation snapshot text is also safely escaped without live HTML nodes
     const citationCard = screen.getByTestId('source-citation-item');

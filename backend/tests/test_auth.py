@@ -230,3 +230,47 @@ class TestAuthEndpoints:
             headers={"Authorization": f"Bearer {forged_for_inactive}"},
         )
         assert me_inactive.status_code == 403
+
+    async def test_all_protected_routes_return_401_with_bearer_challenge(
+        self, raw_async_client: AsyncClient
+    ) -> None:
+        random_ws = uuid.uuid4()
+        random_doc = uuid.uuid4()
+        random_conv = uuid.uuid4()
+        protected_calls: list[tuple[str, str]] = [
+            ("GET", "/auth/me"),
+            ("POST", "/chat/completions"),
+            ("POST", "/workspaces"),
+            ("GET", "/workspaces"),
+            ("GET", f"/workspaces/{random_ws}"),
+            ("PATCH", f"/workspaces/{random_ws}"),
+            ("DELETE", f"/workspaces/{random_ws}"),
+            ("POST", f"/workspaces/{random_ws}/documents/upload"),
+            ("GET", f"/workspaces/{random_ws}/documents"),
+            ("GET", f"/workspaces/{random_ws}/documents/{random_doc}"),
+            ("GET", f"/workspaces/{random_ws}/documents/{random_doc}/chunks"),
+            ("DELETE", f"/workspaces/{random_ws}/documents/{random_doc}"),
+            ("GET", f"/documents/{random_doc}/chunks"),
+            ("POST", f"/workspaces/{random_ws}/search"),
+            ("POST", f"/workspaces/{random_ws}/rag"),
+            ("POST", f"/workspaces/{random_ws}/rag/stream"),
+            ("POST", "/conversations"),
+            ("GET", "/conversations"),
+            ("GET", f"/conversations/{random_conv}"),
+            ("PATCH", f"/conversations/{random_conv}"),
+            ("DELETE", f"/conversations/{random_conv}"),
+            ("GET", f"/conversations/{random_conv}/messages"),
+        ]
+
+        for method, path in protected_calls:
+            res = await raw_async_client.request(method, path)
+            assert res.status_code == 401, f"{method} {path} returned {res.status_code}"
+            assert res.headers.get("www-authenticate") == "Bearer"
+
+            basic_res = await raw_async_client.request(
+                method,
+                path,
+                headers={"Authorization": "Basic dXNlcjpwYXNz"},
+            )
+            assert basic_res.status_code == 401
+            assert basic_res.headers.get("www-authenticate") == "Bearer"

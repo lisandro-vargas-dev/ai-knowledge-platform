@@ -11,6 +11,7 @@ import inspect
 import logging
 from collections.abc import AsyncGenerator
 
+import anyio
 from openai.types.chat import ChatCompletion
 
 from app.llm_client import OpenAIClient
@@ -97,9 +98,10 @@ class ChatService:
         finally:
             aclose = getattr(token_stream, "aclose", None)
             if callable(aclose):
-                try:
-                    close_res = aclose()
-                    if inspect.isawaitable(close_res):
-                        await close_res
-                except Exception:
-                    logger.debug("Ignoring error closing client token stream", exc_info=True)
+                with anyio.CancelScope(shield=True):
+                    try:
+                        close_res = aclose()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug("Ignoring error closing client token stream", exc_info=True)

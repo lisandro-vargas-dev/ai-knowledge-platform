@@ -310,4 +310,89 @@ describe('useChat Audit Hardening — Workspace Switching & Stream Cancellation'
     expect(result.current.messages[1].metrics).toEqual(historicalMetrics);
     expect(result.current.totalTokensUsed).toBe(240);
   });
+
+  it('aborts in-flight getConversation on startNewChat/unmount and ignores stale listWorkspaces after resetSessionData', async () => {
+    let capturedConvSignal: AbortSignal | undefined;
+    let rejectConv: (err: unknown) => void = () => {};
+    let resolveWorkspaces: (value: any) => void = () => {};
+
+    vi.mocked(conversationApi.getConversation).mockImplementationOnce(
+      (_id, signal) => {
+        capturedConvSignal = signal;
+        return new Promise((_resolve, reject) => {
+          rejectConv = reject;
+        });
+      },
+    );
+    vi.mocked(apiClient.listWorkspaces).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveWorkspaces = resolve;
+      }),
+    );
+
+    const { result, unmount } = renderHook(() => useChat());
+
+    let wsPromise!: Promise<void>;
+    let convPromise!: Promise<void>;
+    act(() => {
+      wsPromise = result.current.refreshWorkspaces();
+      convPromise = result.current.loadConversation('conv-abort-1');
+    });
+
+    expect(capturedConvSignal?.aborted).toBe(false);
+
+    // Clicking startNewChat aborts the in-flight getConversation fetch
+    act(() => {
+      result.current.startNewChat();
+    });
+    expect(capturedConvSignal?.aborted).toBe(true);
+
+    // Resetting session data before listWorkspaces resolves prevents stale workspace hydration
+    act(() => {
+      result.current.resetSessionData();
+    });
+
+    await act(async () => {
+      rejectConv(new DOMException('The operation was aborted.', 'AbortError'));
+      resolveWorkspaces({
+        items: [
+          {
+            id: 'ws-stale',
+            name: 'Stale Tenant WS',
+            created_at: '2026-11-11T00:00:00Z',
+            updated_at: '2026-11-11T00:00:00Z',
+          },
+        ],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      });
+      await Promise.all([wsPromise, convPromise]);
+    });
+
+    expect(result.current.workspaces).toEqual([]);
+    expect(result.current.error).toBeNull();
+
+    // Unmounting while a stream is active aborts the active stream
+    let unmountSignal: AbortSignal | undefined;
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _q, options) => {
+        unmountSignal = options?.signal;
+        await new Promise<void>(() => {});
+      },
+    );
+
+    act(() => {
+      result.current.setSelectedWorkspaceId('ws-unmount');
+    });
+    act(() => {
+      void result.current.sendMessage('In-flight before unmount');
+    });
+    await waitFor(() => {
+      expect(unmountSignal).toBeDefined();
+    });
+    expect(unmountSignal?.aborted).toBe(false);
+    unmount();
+    expect(unmountSignal?.aborted).toBe(true);
+  });
 });

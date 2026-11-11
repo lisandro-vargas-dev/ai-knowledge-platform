@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import uuid
+from pathlib import Path
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.config import Config
+from alembic.migration import MigrationContext
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.config import get_settings
+from app.core.security import hash_password
+from app.db.base import Base
 from app.models.conversation import ChatMessage, Conversation
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.user import User
 from app.models.workspace import Workspace
 
 pytestmark = pytest.mark.anyio
@@ -301,3 +312,147 @@ class TestWorkspaceDeletion:
             detached_conv = await s3.get(Conversation, conv_id)
             assert detached_conv is not None
             assert detached_conv.workspace_id is None
+
+    async def test_delete_user_across_fresh_session_cascades_all_owned_records(
+        self, db_engine: AsyncEngine
+    ) -> None:
+        session_factory = async_sessionmaker(
+            bind=db_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+
+        async with session_factory() as s1:
+            user = User(
+                email="cascade-owner@example.com",
+                hashed_password=hash_password("CascadePass123!"),
+                role="user",
+                is_active=True,
+            )
+            s1.add(user)
+            await s1.flush()
+
+            ws = Workspace(owner_id=user.id, name="User Owned Cascade WS")
+            s1.add(ws)
+            await s1.flush()
+
+            doc = Document(
+                workspace_id=ws.id,
+                filename="owned_doc.txt",
+                file_type="txt",
+                status="indexed",
+            )
+            s1.add(doc)
+            await s1.flush()
+
+            chunk = DocumentChunk(
+                document_id=doc.id,
+                chunk_index=0,
+                content="Owned chunk vector data.",
+                char_count=24,
+                token_count=4,
+                embedding=[0.1] * 1536,
+            )
+            s1.add(chunk)
+
+            conv = Conversation(
+                owner_id=user.id,
+                workspace_id=ws.id,
+                title="Owned Thread",
+            )
+            s1.add(conv)
+            await s1.flush()
+
+            msg = ChatMessage(
+                conversation_id=conv.id,
+                role="user",
+                content="Hello owned thread",
+            )
+            s1.add(msg)
+            await s1.commit()
+            user_id, ws_id, doc_id, chunk_id, conv_id, msg_id = (
+                user.id,
+                ws.id,
+                doc.id,
+                chunk.id,
+                conv.id,
+                msg.id,
+            )
+
+        async with session_factory() as s2:
+            user_to_delete = await s2.get(User, user_id)
+            assert user_to_delete is not None
+            await s2.delete(user_to_delete)
+            await s2.commit()
+
+        async with session_factory() as s3:
+            assert await s3.get(User, user_id) is None
+            assert await s3.get(Workspace, ws_id) is None
+            assert await s3.get(Document, doc_id) is None
+            assert await s3.get(DocumentChunk, chunk_id) is None
+            assert await s3.get(Conversation, conv_id) is None
+            assert await s3.get(ChatMessage, msg_id) is None
+
+    async def test_delete_conversation_across_fresh_session_cascades_chat_messages(
+        self, db_engine: AsyncEngine
+    ) -> None:
+        session_factory = async_sessionmaker(
+            bind=db_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+
+        async with session_factory() as s1:
+            conv = Conversation(title="Thread Cascade Check")
+            s1.add(conv)
+            await s1.flush()
+            m1 = ChatMessage(conversation_id=conv.id, role="user", content="Prompt")
+            m2 = ChatMessage(conversation_id=conv.id, role="assistant", content="Reply")
+            s1.add_all([m1, m2])
+            await s1.commit()
+            conv_id, m1_id, m2_id = conv.id, m1.id, m2.id
+
+        async with session_factory() as s2:
+            conv_to_delete = await s2.get(Conversation, conv_id)
+            assert conv_to_delete is not None
+            await s2.delete(conv_to_delete)
+            await s2.commit()
+
+        async with session_factory() as s3:
+            assert await s3.get(Conversation, conv_id) is None
+            assert await s3.get(ChatMessage, m1_id) is None
+            assert await s3.get(ChatMessage, m2_id) is None
+
+
+def test_alembic_migrations_match_models_without_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Alembic migrations 0001..0006 produce a schema matching SQLAlchemy models."""
+    backend_dir = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "alembic_drift_check.db"
+        sync_url = f"sqlite:///{db_path.as_posix()}"
+        monkeypatch.setenv("DATABASE_URL", sync_url)
+        get_settings.cache_clear()
+        try:
+            cfg = Config(str(backend_dir / "alembic.ini"))
+            cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+            command.upgrade(cfg, "head")
+
+            engine = create_engine(sync_url)
+            try:
+                with engine.connect() as conn:
+                    mc = MigrationContext.configure(
+                        conn,
+                        opts={"compare_type": True, "compare_server_default": True},
+                    )
+                    diff = compare_metadata(mc, Base.metadata)
+                    assert diff == []
+            finally:
+                engine.dispose()
+        finally:
+            get_settings.cache_clear()

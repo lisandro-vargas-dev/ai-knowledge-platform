@@ -12,11 +12,13 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from typing import Any, Optional
 
+import anyio
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -288,7 +290,19 @@ class RAGService:
         return sum(estimate_tokens(msg.content) for msg in messages)
 
     @staticmethod
+    def _safe_non_negative_float(value: Any) -> float:
+        """Convert numeric value to a finite non-negative float."""
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(numeric) or numeric < 0.0:
+            return 0.0
+        return numeric
+
+    @classmethod
     def _build_rag_metrics(
+        cls,
         *,
         retrieval_metrics: dict[str, Any] | None,
         chunks_retrieved: int,
@@ -303,22 +317,22 @@ class RAGService:
         ret = retrieval_metrics or {}
         safe_prompt = max(0, int(prompt_tokens))
         safe_completion = max(0, int(completion_tokens))
-        safe_gen_ms = max(0.0, float(llm_generation_ms))
-        tokens_per_second = (
+        safe_gen_ms = cls._safe_non_negative_float(llm_generation_ms)
+        raw_tps = (
             (safe_completion / (safe_gen_ms / 1000.0)) if safe_gen_ms > 0.0 else 0.0
         )
         return RAGMetrics(
-            dense_retrieval_ms=max(0.0, float(ret.get("dense_retrieval_ms", 0.0))),
-            lexical_retrieval_ms=max(0.0, float(ret.get("lexical_retrieval_ms", 0.0))),
-            rerank_ms=max(0.0, float(ret.get("rerank_ms", 0.0))),
-            total_retrieval_ms=max(0.0, float(ret.get("total_retrieval_ms", 0.0))),
-            ttft_ms=max(0.0, float(ttft_ms)),
+            dense_retrieval_ms=cls._safe_non_negative_float(ret.get("dense_retrieval_ms", 0.0)),
+            lexical_retrieval_ms=cls._safe_non_negative_float(ret.get("lexical_retrieval_ms", 0.0)),
+            rerank_ms=cls._safe_non_negative_float(ret.get("rerank_ms", 0.0)),
+            total_retrieval_ms=cls._safe_non_negative_float(ret.get("total_retrieval_ms", 0.0)),
+            ttft_ms=cls._safe_non_negative_float(ttft_ms),
             llm_generation_ms=safe_gen_ms,
-            total_duration_ms=max(0.0, float(total_duration_ms)),
+            total_duration_ms=cls._safe_non_negative_float(total_duration_ms),
             prompt_tokens=safe_prompt,
             completion_tokens=safe_completion,
             total_tokens=safe_prompt + safe_completion,
-            tokens_per_second=max(0.0, tokens_per_second),
+            tokens_per_second=cls._safe_non_negative_float(raw_tps),
             chunks_retrieved=max(0, int(chunks_retrieved)),
             search_mode=str(ret.get("search_mode", search_mode)),
         )
@@ -687,19 +701,27 @@ class RAGService:
         except BaseException:
             rollback_fn = getattr(isolated_session, "rollback", None)
             if callable(rollback_fn):
-                try:
-                    rollback_res = rollback_fn()
-                    if inspect.isawaitable(rollback_res):
-                        await rollback_res
-                except Exception:
-                    logger.exception("Rollback failed in isolated stream persistence session")
+                with anyio.CancelScope(shield=True):
+                    try:
+                        rollback_res = rollback_fn()
+                        if inspect.isawaitable(rollback_res):
+                            await rollback_res
+                    except Exception:
+                        logger.exception("Rollback failed in isolated stream persistence session")
             raise
         finally:
             close_fn = getattr(isolated_session, "close", None)
             if callable(close_fn):
-                close_res = close_fn()
-                if inspect.isawaitable(close_res):
-                    await close_res
+                with anyio.CancelScope(shield=True):
+                    try:
+                        close_res = close_fn()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug(
+                            "Ignoring error closing isolated stream persistence session",
+                            exc_info=True,
+                        )
 
     async def stream_rag_events(
         self,
@@ -800,14 +822,15 @@ class RAGService:
             if token_stream is not None:
                 aclose = getattr(token_stream, "aclose", None)
                 if callable(aclose):
-                    try:
-                        close_res = aclose()
-                        if inspect.isawaitable(close_res):
-                            await close_res
-                    except Exception:
-                        logger.debug(
-                            "Ignoring error closing inner token stream", exc_info=True
-                        )
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            close_res = aclose()
+                            if inspect.isawaitable(close_res):
+                                await close_res
+                        except Exception:
+                            logger.debug(
+                                "Ignoring error closing inner token stream", exc_info=True
+                            )
 
     async def answer_question_stream(
         self,
@@ -846,11 +869,12 @@ class RAGService:
         finally:
             aclose = getattr(events, "aclose", None)
             if callable(aclose):
-                try:
-                    close_res = aclose()
-                    if inspect.isawaitable(close_res):
-                        await close_res
-                except Exception:
-                    logger.debug(
-                        "Ignoring error closing RAG event stream", exc_info=True
-                    )
+                with anyio.CancelScope(shield=True):
+                    try:
+                        close_res = aclose()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug(
+                            "Ignoring error closing RAG event stream", exc_info=True
+                        )
