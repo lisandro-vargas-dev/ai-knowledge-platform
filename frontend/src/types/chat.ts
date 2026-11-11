@@ -26,8 +26,20 @@ export interface ChatCompletionResponse {
   usage: UsageInfo | null;
 }
 
+export interface DatabaseHealth {
+  status: string;
+  dialect: string;
+  vector_extension: string;
+  error?: string | null;
+}
+
 export interface HealthResponse {
   status: string;
+  version?: string;
+  environment?: string;
+  timestamp?: string;
+  database?: DatabaseHealth;
+  detail?: string;
 }
 
 export interface BackendErrorPayload {

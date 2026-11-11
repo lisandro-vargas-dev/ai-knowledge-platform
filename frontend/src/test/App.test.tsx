@@ -111,6 +111,26 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
     expect(apiClient.checkHealth).toHaveBeenCalledTimes(2);
   });
 
+  it('displays "Backend Online" when /health returns Milestone 14 "healthy" diagnostic payload', async () => {
+    vi.mocked(apiClient.checkHealth).mockResolvedValueOnce({
+      status: 'healthy',
+      version: '1.0.0',
+      environment: 'production',
+      timestamp: '2026-11-11T19:50:00Z',
+      database: {
+        status: 'connected',
+        dialect: 'postgresql',
+        vector_extension: 'pgvector_0.7.0',
+      },
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend Online')).toBeInTheDocument();
+    });
+  });
+
   // -------------------------------------------------------------------------
   // Test 2: Send message, loading, assistant response, and token telemetry
   // -------------------------------------------------------------------------

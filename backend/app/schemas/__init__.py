@@ -34,6 +34,10 @@ from app.schemas.document import (
     DocumentRead,
     DocumentResponse,
 )
+from app.schemas.health import (
+    DatabaseHealth,
+    HealthResponse,
+)
 from app.schemas.rag import (
     RAGMetrics,
     RAGQueryRequest,
@@ -62,6 +66,7 @@ __all__ = [
     "ConversationDetailRead",
     "ConversationRead",
     "ConversationUpdate",
+    "DatabaseHealth",
     "DocumentChunkItemRead",
     "DocumentChunkListResponse",
     "DocumentChunkResponse",
@@ -72,6 +77,7 @@ __all__ = [
     "DocumentRead",
     "DocumentResponse",
     "ErrorResponse",
+    "HealthResponse",
     "RAGMetrics",
     "RAGQueryRequest",
     "RAGResponse",

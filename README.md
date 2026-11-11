@@ -1,17 +1,82 @@
 # AI Knowledge Platform
 
-AI-powered knowledge platform with a FastAPI backend, React + TypeScript frontend, PostgreSQL relational persistence with `pgvector` vector similarity search, document ingestion with chunking, and Retrieval-Augmented Generation (RAG) with source citations (Milestone 7 — RAG Pipeline with Sources).
+Enterprise-ready full-stack Retrieval-Augmented Generation (RAG) platform featuring multi-tenant workspace isolation, JWT authentication and RBAC, hybrid semantic + BM25 lexical search with Reciprocal Rank Fusion (RRF), real-time Server-Sent Events (SSE) streaming, persistent multi-turn conversation memory, pipeline telemetry, and multi-stage Docker Compose orchestration.
 
-## Project Overview & Current Scope
+---
 
-- **Milestone 1 (Completed):** FastAPI backend baseline with health check and environment configuration.
-- **Milestone 2 (Completed):** OpenAI-compatible LLM service supporting local Ollama and OpenRouter/OpenAI.
-- **Milestone 3 (Completed):** React 19 + TypeScript + Vite frontend with Tailwind CSS v4, direct LLM conversational interface, backend health check indicator, session token telemetry, and settings controls.
-- **Milestone 4 (Completed):** PostgreSQL relational persistence layer with async SQLAlchemy 2.0, Alembic database migrations, Workspace and Document domain models, cascade deletion, REST API endpoints for workspaces, and zero-cost in-memory SQLite fixtures for automated testing.
-- **Milestone 5 (Completed):** Document ingestion and recursive chunking pipeline. Supports plain text (`.txt`), Markdown (`.md`), and PDF (`.pdf`) formats. Extracts text and page metadata using `pypdf`, chunks content with configurable size (`500`) and overlap (`50`), stores `DocumentChunk` records with character and token counts, and exposes REST endpoints for document upload, retrieval, chunk inspection, and cascade deletion.
-- **Milestone 6 (Completed):** Vector embeddings and similarity search with `pgvector`. Automatically generates vector embeddings for document chunks during ingestion using `EmbeddingService` (batched OpenAI-compatible client). Persists vector data in PostgreSQL via `pgvector` with HNSW cosine distance indexing (`0003_add_vector_embeddings.py`) and a dialect-aware fallback for SQLite test environments. Provides scoped vector similarity search (`POST /workspaces/{id}/search`) with `top_k`, cosine score thresholding, and strict workspace isolation.
-- **Milestone 7 (Completed):** Grounded RAG pipeline with verifiable source citations (`POST /workspaces/{id}/rag`). Orchestrates query embedding, workspace-scoped vector retrieval, strict anti-hallucination prompt construction (`RAGService`), LLM answer synthesis (`ChatService`), and verified source citation attribution (`RAGSourceCitation`) with token usage telemetry.
-- *Note:* Server-Sent Events (SSE) streaming is planned for Milestone 8.
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React 19, TypeScript 7, Vite 8, Tailwind CSS v4, `lucide-react`, `react-markdown`, `oxlint`, Vitest + Testing Library |
+| **Reverse Proxy** | Nginx (`nginx:alpine`) with SPA history fallback, static immutable caching, security headers, and SSE anti-buffering |
+| **Backend API** | Python 3.11, FastAPI, Uvicorn (multi-worker), Pydantic v2, `pydantic-settings`, `httpx` |
+| **Persistence & Vector Engine** | PostgreSQL 16, `pgvector` (HNSW cosine index), SQLAlchemy 2.0 Async (`asyncpg`), Alembic migrations, `aiosqlite` (isolated test fallback) |
+| **Retrieval & AI** | OpenAI-compatible SDK (OpenAI / OpenRouter / Ollama), batched embeddings (`text-embedding-3-small`, 1536d), BM25 lexical scoring, Reciprocal Rank Fusion (RRF), recursive chunking, `pypdf` |
+| **Security & Auth** | Salted PBKDF2-HMAC-SHA256 password hashing, HS256 JWT bearer authentication, RBAC (`admin` / `user`), strict tenant isolation |
+| **Packaging & Ops** | Multi-stage Dockerfiles (non-root backend user `appuser`), Docker Compose (`pgvector/pgvector:pg16`), active `/health` diagnostics, PowerShell launcher (`start-dev.ps1`) |
+
+---
+
+## Architecture Topology
+
+```text
++-----------------------------------------------------------------------------+
+|                           Client Browser (:3000)                            |
+|                  React 19 + TypeScript + Vite SPA Bundle                    |
++--------------------------------------+--------------------------------------+
+                                       | HTTP / Fetch / EventStream (/api/*)
+                                       v
++-----------------------------------------------------------------------------+
+|                     Frontend Container — Nginx (:80 -> :3000)               |
+|  - Serves static SPA (/usr/share/nginx/html) with try_files fallback        |
+|  - Immutable Cache-Control on /assets/*.js|css, no-cache on /index.html     |
+|  - Security headers (X-Frame-Options, X-Content-Type-Options, Referrer)     |
+|  - Reverse proxy ^/(api|auth)/ -> backend:8000 (strips /api prefix)         |
+|  - SSE anti-buffering: proxy_buffering off, proxy_cache off, 300s timeout   |
++--------------------------------------+--------------------------------------+
+                                       | Internal Docker Bridge (app-network)
+                                       v
++-----------------------------------------------------------------------------+
+|                   Backend Container — FastAPI + Uvicorn (:8000)             |
+|  - Non-root runtime user (appuser), 2 Uvicorn workers, active /health       |
+|  - JWT Auth & RBAC (auth_router) + Tenant Enforcement (dependencies.py)     |
+|  - Document Ingestion: TXT / MD / PDF -> Recursive Chunker -> Embeddings    |
+|  - Hybrid Retrieval: pgvector HNSW Cosine + BM25 Lexical + RRF Fusion       |
+|  - Grounded RAG & SSE Streaming: sources -> tokens -> metrics -> done       |
+|  - Persistent Multi-Turn Memory: token-budgeted sliding conversation window |
++------------------+---------------------------------------+------------------+
+                   | SQLAlchemy 2.0 Async (asyncpg)        | Async HTTPS
+                   v                                       v
++----------------------------------+     +------------------------------------+
+|   PostgreSQL 16 + pgvector (:5432)|    | OpenAI-Compatible LLM & Embeddings |
+|  - pgvector/pgvector:pg16        |     |  - OpenAI / OpenRouter / Ollama    |
+|  - HNSW vector_cosine_ops index  |     |  - Configurable base URL & model   |
+|  - Alembic schema migrations     |     +------------------------------------+
+|  - Named volume: pgdata          |
++----------------------------------+
+```
+
+---
+
+## 14-Milestone Completed Roadmap
+
+| Milestone | Status | Commit | Core Capabilities Delivered |
+|---|:---:|---|---|
+| **M1** — FastAPI Baseline | `[x]` | `7420bfe` | Project layout, `GET /health` baseline, environment settings, PowerShell workflow |
+| **M2** — LLM API Integration | `[x]` | `f7dce46` | Async `OpenAIClient`, `ChatService`, `POST /chat/completions`, typed error mapping |
+| **M3** — React + TypeScript UI | `[x]` | `08a6ba8` | React 19 + Tailwind v4 chat interface, health badge, settings drawer, token counter |
+| **M4** — PostgreSQL Persistence | `[x]` | `ad180be` | Async SQLAlchemy 2.0, Alembic migrations, `Workspace` & `Document` models, CRUD API |
+| **M5** — Document Ingestion | `[x]` | `eec37c5` | `.txt`/`.md`/`.pdf` text extraction (`pypdf`), recursive chunking with overlap, 20 MB guard |
+| **M6** — Vector Search (`pgvector`) | `[x]` | `f3629cf` | Batched `EmbeddingService`, `pgvector` HNSW cosine index, SQLite dialect fallback |
+| **M7** — Grounded RAG Pipeline | `[x]` | `b19969a` | `RAGService` prompt grounding, anti-hallucination constraints, verifiable citations (`510454c` audit) |
+| **M8** — End-to-End SSE Streaming | `[x]` | `c50e2cd` | Progressive token streaming (`sources`, `token`, `done`), abort/stop handling (`e6bf81c` hardening) |
+| **M9** — Conversation Memory | `[x]` | `0ac2c37` | Persisted `Conversation` & `ChatMessage` threads, sidebar CRUD, token-budgeted sliding window |
+| **M10** — Hybrid Search & RRF | `[x]` | `a2b3a6a` | BM25 lexical scoring, Reciprocal Rank Fusion (`RerankService`), mode switcher (`00ed73f` audit) |
+| **M11** — Document Manager & Inspector | `[x]` | `0f0f13f` | Upload progress modal, document deletion, paginated `ChunkViewerModal` (`220b061` audit) |
+| **M12** — Pipeline Observability | `[x]` | `5c7ff72` | Retrieval/TTFT/throughput `RAGMetrics`, SSE `metrics` frame, UI `MetricsBadge` (`63db0a6` hardening) |
+| **M13** — Auth, RBAC & Multi-Tenancy | `[x]` | `8a0f19f` | JWT auth (`/auth/register`, `/login`, `/token`, `/me`), RBAC, workspace/thread isolation (`fa6953c` audit) |
+| **M14** — Production Packaging & Docs | `[x]` | *HEAD* | Active DB/pgvector `/health` diagnostics (200/503), multi-stage Docker, Nginx SSE proxy, Compose, `start-dev.ps1` |
 
 ---
 
@@ -20,366 +85,240 @@ AI-powered knowledge platform with a FastAPI backend, React + TypeScript fronten
 ```text
 ai-knowledge-platform/
 ├── backend/
-│   ├── alembic/                   # Alembic async migration environment and versions
-│   │   ├── versions/              # Migration scripts (0001_initial_schema, 0002_document_chunks, 0003_add_vector_embeddings)
-│   │   └── env.py                 # Async migration runner wired to application Settings
+│   ├── alembic/
+│   │   ├── versions/                  # Schema migrations (0001 through 0006)
+│   │   └── env.py                     # Async Alembic migration runner wired to Settings
 │   ├── app/
-│   │   ├── db/                    # Database engine, sessionmaker, and Base
-│   │   │   ├── base.py            # SQLAlchemy DeclarativeBase
-│   │   │   └── session.py         # Async engine & get_db_session FastAPI dependency
-│   │   ├── models/                # SQLAlchemy 2.0 domain models
-│   │   │   ├── document.py        # Document model with foreign key & cascade
-│   │   │   ├── document_chunk.py  # DocumentChunk model with pgvector VectorType & metrics
-│   │   │   └── workspace.py       # Workspace model with documents relationship
-│   │   ├── routers/               # REST API routers
-│   │   │   ├── documents.py       # Document upload, listing, chunks, and deletion
-│   │   │   ├── rag.py             # Grounded RAG endpoint (/workspaces/{id}/rag)
-│   │   │   ├── search.py          # Vector similarity search (/workspaces/{id}/search)
-│   │   │   └── workspaces.py      # CRUD endpoints for workspaces (/workspaces)
-│   │   ├── schemas/               # Typed Pydantic request/response schemas
-│   │   │   ├── chat.py            # Chat schemas & usage telemetry
-│   │   │   ├── document.py        # Document & DocumentChunk schemas
-│   │   │   ├── rag.py             # RAG query, source citation, and response schemas
-│   │   │   ├── search.py          # Vector search request and response schemas
-│   │   │   └── workspace.py       # Workspace CRUD schemas
-│   │   ├── services/              # Ingestion, embeddings, search, and RAG service layer
-│   │   │   ├── document_service.py # Ingestion orchestration with embedding generation
-│   │   │   ├── embedding_service.py # Batched vector embeddings generation
-│   │   │   ├── rag_service.py     # Grounded prompt builder & RAG synthesis pipeline
-│   │   │   ├── text_chunker.py    # Recursive character text chunker with overlap
-│   │   │   ├── text_extractor.py  # Extractor for TXT, Markdown, and PDF
-│   │   │   └── vector_search_service.py # Workspace-scoped cosine similarity search
-│   │   ├── chat_service.py        # LLM orchestration service
-│   │   ├── config.py              # Settings via pydantic-settings & DB/vector config
-│   │   ├── exceptions.py          # Custom domain LLM exception hierarchy
-│   │   ├── llm_client.py          # Decoupled OpenAI client wrapper
-│   │   └── main.py                # FastAPI app (v0.7.0), lifespan, CORS, and routers
-│   ├── tests/                     # 103 automated pytest tests (100% passing)
-│   │   ├── conftest.py            # Isolated async SQLite fixtures & mock embeddings
-│   │   ├── test_documents_api.py  # Document upload, chunking, and cascade tests
-│   │   ├── test_embedding_service.py # Unit tests for EmbeddingService & error cases
-│   │   ├── test_rag.py            # Unit & integration tests for RAG grounding & isolation
-│   │   ├── test_vector_search.py  # Vector search scoring, threshold & isolation tests
-│   │   ├── test_text_chunker.py   # Unit tests for text chunker and overlap
-│   │   ├── test_text_extractor.py # Unit tests for TXT, MD, and PDF extraction
-│   │   ├── test_workspaces.py     # Workspace CRUD & cascade persistence tests
-│   │   └── ...                    # Chat, health, schemas, and LLM client tests
-│   ├── alembic.ini                # Alembic CLI configuration
+│   │   ├── core/security.py           # PBKDF2 password hashing & HS256 JWT helpers
+│   │   ├── db/                        # Declarative Base & AsyncSession lifecycle
+│   │   ├── models/                    # User, Workspace, Document, DocumentChunk, Conversation, ChatMessage
+│   │   ├── routers/                   # health, auth, workspaces, documents, search, rag, conversations
+│   │   ├── schemas/                   # Typed Pydantic v2 request/response contracts
+│   │   ├── services/                  # Ingestion, chunking, embeddings, hybrid/vector/BM25 search, RRF, RAG, auth
+│   │   ├── chat_service.py            # Direct & streaming LLM completion orchestration
+│   │   ├── config.py                  # pydantic-settings configuration
+│   │   ├── dependencies.py            # JWT bearer auth & tenant ownership guards
+│   │   ├── exceptions.py              # Domain LLM exception hierarchy
+│   │   ├── llm_client.py              # Async OpenAI-compatible client wrapper
+│   │   └── main.py                    # FastAPI app v1.0.0, lifespan, CORS, routers, error handlers
+│   ├── tests/                         # Automated pytest suite (in-memory SQLite + mocked LLM/embeddings)
+│   ├── .dockerignore
 │   ├── .env.example
+│   ├── alembic.ini
+│   ├── Dockerfile                     # Multi-stage python:3.11-slim builder + non-root appuser runtime
 │   ├── pyproject.toml
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
-│   │   ├── api/
-│   │   │   └── client.ts          # Typed API client, ApiError class, error parsing
-│   │   ├── components/
-│   │   │   ├── ChatInput.tsx      # Textarea with Enter/Shift+Enter controls
-│   │   │   ├── ErrorBanner.tsx    # Diagnostic error banner with Retry/Dismiss
-│   │   │   ├── Header.tsx         # Health indicator, active model, token counter
-│   │   │   ├── MessageItem.tsx    # Message bubble with Markdown & telemetry
-│   │   │   ├── MessageList.tsx    # Scrollable list, loading & honest empty state
-│   │   │   └── SettingsPanel.tsx  # Collapsible inference settings overrides
-│   │   ├── hooks/
-│   │   │   └── useChat.ts         # Encapsulated chat state & business logic
-│   │   ├── test/
-│   │   │   ├── App.test.tsx       # Integration tests (health, send, retry, clear)
-│   │   │   ├── client.test.ts     # Unit tests for API client & error mapping
-│   │   │   └── setup.ts          # Testing library & JSDOM mocks
-│   │   ├── types/
-│   │   │   └── chat.ts            # Strict TypeScript interfaces
-│   │   ├── App.tsx                # Main view layout
-│   │   ├── index.css              # Tailwind CSS imports
-│   │   └── main.tsx               # React DOM entrypoint
+│   │   ├── api/client.ts              # Auth-aware fetch wrapper, SSE frame parser & streamRAGResponse
+│   │   ├── components/                # Header, AuthModal, ChatInput, MessageList/Item, MetricsBadge, DocumentManagerModal, ChunkViewerModal, Sidebar
+│   │   ├── context/                   # AuthContext & useAuth hook
+│   │   ├── hooks/                     # useChat & useDocuments state hooks
+│   │   ├── services/                  # authApi, conversationApi, documentApi
+│   │   ├── test/                      # Vitest unit & integration test suites
+│   │   └── types/                     # Strict TypeScript definitions
+│   ├── .dockerignore
 │   ├── .env.example
+│   ├── Dockerfile                     # Multi-stage node:20-alpine builder + nginx:alpine runtime
+│   ├── nginx.conf                     # SPA fallback, security/cache headers, /api & /auth proxy with SSE anti-buffering
 │   ├── package.json
-│   ├── tsconfig.json
-│   └── vite.config.ts             # Tailwind plugin, dev proxy (/api), Vitest config
-├── docs/
-│   └── project-spec.md            # Product specification & milestone roadmap
+│   └── vite.config.ts
+├── docs/                              # Product specification, progress notes, and runbooks
+├── docker-compose.yml                 # Production orchestration: db (pgvector:pg16) + backend + frontend
+├── start-dev.ps1                      # Windows PowerShell launcher (Docker Compose or Local Dev)
 └── README.md
 ```
 
 ---
 
-## Prerequisites
+## Getting Started
 
-- **Windows 11 (or 10) 64-bit**
-- **Python 3.11+** (verified with Python 3.11.9)
-- **Node.js 18+** and **npm** (verified with Node.js / npm 11.21.0)
-- **Git**
+### Option 1: Production Stack with Docker Compose (Recommended)
+
+**Prerequisites:** Docker Desktop (or Docker Engine with `docker compose` v2).
+
+1. *(Optional)* Set environment overrides in your shell or a root `.env` file before starting:
+   ```powershell
+   $env:JWT_SECRET_KEY = "replace-with-a-long-random-production-secret"
+   $env:OPENAI_API_KEY = "sk-your-openai-or-openrouter-key"
+   ```
+2. Build and start PostgreSQL (`pgvector/pgvector:pg16`), the FastAPI backend (automatically executing `alembic upgrade head`), and the Nginx/React frontend:
+   ```powershell
+   docker compose up --build
+   ```
+   Or using the PowerShell helper:
+   ```powershell
+   .\start-dev.ps1 -Mode docker
+   ```
+3. Access the running services:
+   - **Frontend Web UI (Nginx):** `http://localhost:3000`
+   - **Frontend Proxy Healthcheck:** `http://localhost:3000/api/health`
+   - **Backend Direct API:** `http://localhost:8000`
+   - **Backend Health Diagnostics:** `http://localhost:8000/health`
+   - **Interactive OpenAPI Docs:** `http://localhost:8000/docs`
+
+To stop and remove containers (preserving the `pgdata` volume):
+```powershell
+docker compose down
+```
 
 ---
 
-## 1. Backend Setup & Run (Windows PowerShell)
+### Option 2: Local Development (Windows PowerShell)
 
-### Installation
+**Prerequisites:**
+- **Windows 10 / 11 (64-bit)**
+- **Python 3.11+**
+- **Node.js 20+ LTS & npm**
+- **PostgreSQL 16 + `pgvector`** (or Docker for DB-only execution)
 
-From the repository root:
-
+#### Quick Launcher
+Run the interactive launcher (or pass `-Mode local` directly):
 ```powershell
-# Create virtual environment if not already present
-py -3.11 -m venv backend\.venv
-
-# Upgrade pip and install backend dependencies
-.\backend\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\start-dev.ps1 -Mode local
 ```
 
-### Configuration
+#### Manual Setup
 
-Copy the example environment file:
-
-```powershell
-Copy-Item backend\.env.example backend\.env
-```
-
-Key environment variables in `backend/.env`:
-- `DATABASE_URL`: PostgreSQL async connection string (default: `postgresql+asyncpg://postgres:postgres@localhost:5432/ai_knowledge_platform`).
-- `OPENAI_API_KEY`: API key for upstream LLM provider.
-- `OPENAI_MODEL`: Default model (e.g. `gpt-4o-mini`).
-- `OPENAI_BASE_URL`: Base URL (default: `https://api.openai.com/v1`, or local Ollama `http://localhost:11434/v1`).
-- `EMBEDDING_MODEL`: Model identifier for text embeddings (default: `text-embedding-3-small`).
-- `EMBEDDING_DIMENSIONS`: Vector dimensions produced by the model (default: `1536`).
-- `CORS_ORIGINS`: Allowed origins (default: `["http://localhost:5173", "http://127.0.0.1:5173"]`).
-
-### Database Migrations (Alembic)
-
-To apply database schema migrations against PostgreSQL:
-
-```powershell
-Set-Location backend
-..\backend\.venv\Scripts\python.exe -m alembic upgrade head
-Set-Location ..
-```
-
-To create a new migration after updating models:
-
-```powershell
-Set-Location backend
-..\backend\.venv\Scripts\python.exe -m alembic revision --autogenerate -m "description_of_change"
-Set-Location ..
-```
-
-### Running Backend Tests
-
-```powershell
-.\backend\.venv\Scripts\python.exe -m pytest backend/tests -v
-```
-
-### Starting Backend Server
-
-Start Uvicorn bound to `127.0.0.1:8000`:
-
-```powershell
-.\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
-```
-
-### Document Ingestion & Management API
-
-Milestone 5 adds multipart document upload, text extraction, chunking, and querying endpoints:
-
-- **Upload Document:**
-  ```powershell
-  # Using curl.exe (Windows built-in)
-  curl.exe -F "file=@path/to/document.pdf" http://127.0.0.1:8000/workspaces/<workspace_id>/documents/upload
-
-  # Using PowerShell Invoke-RestMethod
-  $form = @{ file = Get-Item -Path "path/to/notes.md" }
-  Invoke-RestMethod -Uri "http://127.0.0.1:8000/workspaces/<workspace_id>/documents/upload" -Method Post -Form $form
-  ```
-
-- **List Documents in Workspace:**
-  ```powershell
-  curl.exe http://127.0.0.1:8000/workspaces/<workspace_id>/documents
-  ```
-
-- **Inspect Document Details & Chunk Count:**
-  ```powershell
-  curl.exe http://127.0.0.1:8000/workspaces/<workspace_id>/documents/<document_id>
-  ```
-
-- **Inspect Extracted Chunks:**
-  ```powershell
-  curl.exe http://127.0.0.1:8000/workspaces/<workspace_id>/documents/<document_id>/chunks
-  ```
-
-- **Delete Document & Associated Chunks:**
-  ```powershell
-  curl.exe -X DELETE http://127.0.0.1:8000/workspaces/<workspace_id>/documents/<document_id>
-  ```
-
-### Vector Similarity Search API (pgvector)
-
-Milestone 6 adds workspace-scoped semantic vector search using cosine similarity:
-
-- **Endpoint:** `POST /workspaces/{workspace_id}/search`
-- **Request Body:**
-  ```json
-  {
-    "query": "vector indexing and cosine similarity",
-    "top_k": 5,
-    "score_threshold": 0.0
-  }
-  ```
-- **PowerShell Example (Invoke-RestMethod):**
-  ```powershell
-  $body = @{
-      query = "vector indexing and cosine similarity"
-      top_k = 5
-      score_threshold = 0.2
-  } | ConvertTo-Json
-
-  $response = Invoke-RestMethod -Uri "http://127.0.0.1:8000/workspaces/<workspace_id>/search" `
-      -Method Post `
-      -ContentType "application/json" `
-      -Body $body
-
-  $response.results | Format-Table document_name, similarity_score, chunk_index, content
-  ```
-- **cURL Example:**
-  ```powershell
-  curl.exe -X POST "http://127.0.0.1:8000/workspaces/<workspace_id>/search" `
-    -H "Content-Type: application/json" `
-    -d "{\"query\": \"neural networks\", \"top_k\": 3, \"score_threshold\": 0.1}"
-  ```
-
-### RAG Pipeline with Source Citations
-
-Milestone 7 completes the end-to-end Retrieval-Augmented Generation pipeline with verifiable workspace-scoped citations:
-
-```text
-User Question
-   │
-   ▼
-EmbeddingService.generate_embedding()  ──► Query Vector
-   │
-   ▼
-VectorSearchService.search_similar_chunks()  ──► Top-K Workspace Chunks (pgvector)
-   │
-   ▼
-RAGService.build_grounded_prompt()
-   ├─► Context present: Strict anti-hallucination rules + [Source 1], [Source 2]...
-   └─► No context: Honest fallback instruction (no speculation)
-   │
-   ▼
-ChatService.complete()  ──► Grounded LLM Answer + Token Telemetry
-   │
-   ▼
-RAGResponse (answer, sources[], model, usage, context_found)
-```
-
-- **Endpoint:** `POST /workspaces/{workspace_id}/rag`
-- **Example Request Body:**
-  ```json
-  {
-    "question": "How does vector indexing work in PostgreSQL?",
-    "top_k": 5,
-    "score_threshold": 0.2,
-    "temperature": 0.2,
-    "max_tokens": 1024
-  }
-  ```
-- **Example Response Body (HTTP 200 OK):**
-  ```json
-  {
-    "answer": "Vector indexing in PostgreSQL uses pgvector HNSW indexes for fast cosine similarity search [Source 1].",
-    "sources": [
-      {
-        "chunk_id": "550e8400-e29b-41d4-a716-446655440000",
-        "document_id": "123e4567-e89b-12d3-a456-426614174000",
-        "document_name": "architecture_notes.md",
-        "chunk_index": 2,
-        "content": "PostgreSQL stores document embeddings via pgvector with HNSW cosine distance indexing.",
-        "similarity_score": 0.89,
-        "metadata_json": null
-      }
-    ],
-    "model": "gpt-4o-mini",
-    "usage": {
-      "prompt_tokens": 240,
-      "completion_tokens": 32,
-      "total_tokens": 272
-    },
-    "context_found": true
-  }
-  ```
-- **PowerShell Example (`Invoke-RestMethod`):**
-  ```powershell
-  $body = @{
-      question = "How does vector indexing work in PostgreSQL?"
-      top_k = 5
-      score_threshold = 0.2
-  } | ConvertTo-Json
-
-  $response = Invoke-RestMethod -Uri "http://127.0.0.1:8000/workspaces/<workspace_id>/rag" `
-      -Method Post `
-      -ContentType "application/json" `
-      -Body $body
-
-  $response.answer
-  $response.sources | Format-Table document_name, chunk_index, similarity_score
-  ```
+1. **Create virtual environment and install backend dependencies:**
+   ```powershell
+   py -3.11 -m venv backend\.venv
+   .\backend\.venv\Scripts\python.exe -m pip install --upgrade pip
+   .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+   ```
+2. **Configure environment files:**
+   ```powershell
+   Copy-Item backend\.env.example backend\.env
+   Copy-Item frontend\.env.example frontend\.env
+   ```
+3. **Run Alembic database migrations (against PostgreSQL):**
+   ```powershell
+   Set-Location backend
+   ..\backend\.venv\Scripts\python.exe -m alembic upgrade head
+   Set-Location ..
+   ```
+4. **Start Backend (port `8000`):**
+   ```powershell
+   .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
+   ```
+5. **Install & Start Frontend (port `5173`):**
+   ```powershell
+   npm --prefix frontend install
+   npm --prefix frontend run dev
+   ```
+   Open `http://127.0.0.1:5173`. Vite proxies `/api/*` requests to `http://127.0.0.1:8000/*`.
 
 ---
 
-## 2. Frontend Setup & Run (Windows PowerShell)
+## Environment Configuration Reference
 
-### Installation
+### Backend (`backend/.env`)
 
-From the repository root:
+| Variable | Default | Description |
+|---|---|---|
+| `APP_NAME` | `AI Knowledge Platform Backend` | Application display name in OpenAPI metadata |
+| `APP_VERSION` | `1.0.0` | Semantic version reported by FastAPI and `/health` |
+| `ENVIRONMENT` | `development` | Active runtime environment (`development`, `production`, etc.) |
+| `DEBUG` | `false` | Enables `DEBUG` logging and SQLAlchemy SQL echo |
+| `CORS_ORIGINS` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | JSON list of allowed CORS origins |
+| `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/ai_knowledge_platform` | Async SQLAlchemy connection string |
+| `OPENAI_API_KEY` | `""` | API key for OpenAI-compatible LLM & embedding provider |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Default chat completion model |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI, OpenRouter, or local Ollama (`http://localhost:11434/v1`) |
+| `OPENAI_TIMEOUT_SECONDS` | `30.0` | HTTP request timeout (`1.0`–`300.0` s) |
+| `OPENAI_MAX_RETRIES` | `2` | Maximum automatic retries on transient errors (`0`–`10`) |
+| `OPENAI_MAX_TOKENS` | `1024` | Default generation `max_tokens` (`1`–`128000`) |
+| `OPENAI_TEMPERATURE` | `0.7` | Default sampling temperature (`0.0`–`2.0`) |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | Model identifier for chunk and query embeddings |
+| `EMBEDDING_DIMENSIONS` | `1536` | Vector dimensionality (must match `document_chunks.embedding` schema) |
+| `CHAT_MEMORY_WINDOW_SIZE` | `10` | Maximum recent historical turns included in multi-turn RAG prompts (`1`–`100`) |
+| `CHAT_MEMORY_MAX_TOKENS` | `2000` | Estimated token budget for historical conversation context |
+| `HYBRID_SEARCH_ENABLED` | `true` | Enables hybrid dense + BM25 search pipeline |
+| `HYBRID_SEARCH_DEFAULT_MODE` | `hybrid` | Default retrieval strategy (`hybrid`, `semantic`, `lexical`) |
+| `RRF_K` | `60` | Smoothing constant $k$ for Reciprocal Rank Fusion |
+| `DENSE_WEIGHT` | `0.7` | Weight applied to dense vector rankings in RRF |
+| `LEXICAL_WEIGHT` | `0.3` | Weight applied to BM25 lexical rankings in RRF |
+| `JWT_SECRET_KEY` | `dev-insecure-secret-key-change-in-prod-0987654321` | HMAC signing secret (minimum 16 chars; **must override in production**) |
+| `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | Access token lifetime in minutes (default 24 hours) |
 
-```powershell
-npm --prefix frontend install
+### Frontend (`frontend/.env`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `VITE_API_BASE_URL` | `/api` | Base URL prefix used by the SPA (`vite.config.ts` and `nginx.conf` strip `/api` before forwarding to backend) |
+
+---
+
+## Active Infrastructure Healthcheck & API Overview
+
+### `GET /health`
+
+Performs a non-blocking, timeout-bounded `SELECT 1` connectivity check on the active `AsyncSession` and inspects the SQL dialect and vector engine:
+- **PostgreSQL**: queries `SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';`
+- **SQLite (test environment)**: reports `"sqlite_fallback"`
+
+**Healthy Response (`200 OK`):**
+```json
+{
+  "status": "healthy",
+  "version": "1.0.0",
+  "environment": "production",
+  "timestamp": "2026-11-11T19:50:00Z",
+  "database": {
+    "status": "connected",
+    "dialect": "postgresql",
+    "vector_extension": "pgvector_0.7.0"
+  }
+}
 ```
 
-### Configuration
-
-Copy the example environment file:
-
-```powershell
-Copy-Item frontend\.env.example frontend\.env
+**Unhealthy Response (`503 Service Unavailable`):**
+Returned on timeout, operational error, or connection refusal with sanitized error details (credentials stripped):
+```json
+{
+  "status": "unhealthy",
+  "version": "1.0.0",
+  "environment": "production",
+  "timestamp": "2026-11-11T19:50:00Z",
+  "database": {
+    "status": "disconnected",
+    "dialect": "postgresql",
+    "vector_extension": "unavailable",
+    "error": "OperationalError: connection refused..."
+  },
+  "detail": "OperationalError: connection refused..."
+}
 ```
 
-`VITE_API_BASE_URL` defaults to `/api` which is forwarded by the Vite dev proxy to `http://127.0.0.1:8000`.
+### Core API Endpoints
 
-### Running Frontend Tests
+| Group | Endpoints |
+|---|---|
+| **Diagnostics** | `GET /health` |
+| **Auth** | `POST /auth/register`, `POST /auth/login`, `POST /auth/token`, `GET /auth/me` |
+| **Workspaces** | `POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `PATCH /workspaces/{id}`, `DELETE /workspaces/{id}` |
+| **Documents & Chunks** | `POST /workspaces/{id}/documents/upload`, `GET /workspaces/{id}/documents`, `GET /workspaces/{id}/documents/{doc_id}`, `DELETE /workspaces/{id}/documents/{doc_id}`, `GET /workspaces/{id}/documents/{doc_id}/chunks`, `GET /documents/{doc_id}/chunks` |
+| **Search & RAG** | `POST /workspaces/{id}/search`, `POST /workspaces/{id}/rag`, `POST /workspaces/{id}/rag/stream` (SSE) |
+| **Conversations** | `POST /conversations`, `GET /conversations`, `GET /conversations/{id}`, `PATCH /conversations/{id}`, `DELETE /conversations/{id}`, `GET /conversations/{id}/messages` |
+| **Direct Chat** | `POST /chat/completions` |
 
-Run Vitest unit and integration tests (16 tests, 100% mocked, 0 external calls):
+---
+
+## Testing & Quality Assurance
+
+All automated suites run completely offline with zero live external API calls (using isolated in-memory SQLite fixtures, mocked LLM/embedding providers, and mocked `fetch` streams).
 
 ```powershell
+# 1. Run all backend tests (pytest)
+.\backend\.venv\Scripts\python.exe -m pytest -v backend/tests
+
+# 2. Run all frontend tests (Vitest + Testing Library)
 npm --prefix frontend test
-```
 
-### Building for Production
+# 3. Lint frontend codebase (oxlint)
+npm --prefix frontend run lint
 
-Compile TypeScript and build the production bundle:
-
-```powershell
+# 4. Type-check and build frontend production bundle
 npm --prefix frontend run build
 ```
-
-### Starting Frontend Dev Server
-
-Launch the Vite development server (bound to `127.0.0.1:5173`):
-
-```powershell
-npm --prefix frontend run dev
-```
-
-Open your browser at `http://127.0.0.1:5173`.
-
----
-
-## Verification Endpoints
-
-1. **Direct Backend Health Check:**
-   ```powershell
-   Invoke-RestMethod -Uri http://127.0.0.1:8000/health -Method Get
-   # Returns: {"status": "ok"}
-   ```
-
-2. **Frontend Dev Server Proxy Health Check:**
-   ```powershell
-   Invoke-RestMethod -Uri http://127.0.0.1:5173/api/health -Method Get
-   # Returns: {"status": "ok"}
-   ```

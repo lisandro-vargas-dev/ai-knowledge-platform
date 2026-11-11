@@ -87,7 +87,7 @@ export default function App() {
   const fetchHealthStatus = useCallback(async (): Promise<'online' | 'offline'> => {
     try {
       const res = await checkHealth();
-      return res && res.status === 'ok' ? 'online' : 'offline';
+      return res && (res.status === 'healthy' || res.status === 'ok') ? 'online' : 'offline';
     } catch {
       return 'offline';
     }

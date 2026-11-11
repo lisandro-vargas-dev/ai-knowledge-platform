@@ -6,6 +6,7 @@ no real provider calls are made.
 
 from __future__ import annotations
 
+from typing import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
@@ -14,10 +15,13 @@ from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.completion_usage import CompletionUsage
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 import app.main as main_module
 from app.chat_service import ChatService
 from app.config import Settings
+from app.db.session import get_db_session
 from app.dependencies import get_current_active_user
 from app.exceptions import (
     LLMAuthenticationError,
@@ -85,7 +89,24 @@ def mock_service():
 
 @pytest.fixture()
 def client():
-    """Create a TestClient with auth override that does NOT trigger lifespan."""
+    """Create a TestClient with isolated auth and in-memory DB overrides."""
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
+        async with session_factory() as session:
+            yield session
+
     dummy_user = User(
         id=uuid.uuid4(),
         email="api-client@example.com",
@@ -94,24 +115,30 @@ def client():
         is_active=True,
     )
     app.dependency_overrides[get_current_active_user] = lambda: dummy_user
+    app.dependency_overrides[get_db_session] = _override_get_db_session
     try:
         yield TestClient(app, raise_server_exceptions=False)
     finally:
         app.dependency_overrides.pop(get_current_active_user, None)
+        app.dependency_overrides.pop(get_db_session, None)
 
 
 # ---------------------------------------------------------------------------
-# /health — backward compatibility with M1
+# /health — active diagnostic contract
 # ---------------------------------------------------------------------------
 
 
 class TestHealthEndpoint:
-    """Ensure /health still works exactly as in Milestone 1."""
+    """Ensure /health returns the active diagnostic payload and has no duplicate routes."""
 
     def test_health_returns_ok(self, client) -> None:
         response = client.get("/health")
         assert response.status_code == 200
-        assert response.json() == {"status": "ok"}
+        payload = response.json()
+        assert payload["status"] == "healthy"
+        assert payload["version"] == "1.0.0"
+        assert payload["database"]["status"] == "connected"
+        assert payload["database"]["dialect"] == "sqlite"
 
     def test_no_duplicate_api_routes_registered(self) -> None:
         schema = app.openapi()
@@ -349,20 +376,42 @@ class TestAppLifespan:
             emb_close_calls += 1
             await orig_emb_close(self_service)
 
-        with (
-            patch.object(OpenAIClient, "close", autospec=True, side_effect=_tracked_llm_close),
-            patch.object(EmbeddingService, "close", autospec=True, side_effect=_tracked_emb_close),
-        ):
-            with TestClient(app) as lifespan_client:
-                assert main_module._chat_service is not None
-                doc_svc = documents_router.get_document_service()
-                search_svc = search_router.get_search_service()
-                rag_svc = rag_router.get_rag_service()
-                assert doc_svc.embedding_service is search_svc.embedding_service
-                assert rag_svc.vector_search_service is search_svc
-                assert rag_svc.chat_service is main_module._chat_service
-                res = lifespan_client.get("/health")
-                assert res.status_code == 200
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+
+        async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
+            async with session_factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db_session] = _override_get_db_session
+        try:
+            with (
+                patch.object(OpenAIClient, "close", autospec=True, side_effect=_tracked_llm_close),
+                patch.object(EmbeddingService, "close", autospec=True, side_effect=_tracked_emb_close),
+            ):
+                with TestClient(app) as lifespan_client:
+                    assert main_module._chat_service is not None
+                    doc_svc = documents_router.get_document_service()
+                    search_svc = search_router.get_search_service()
+                    rag_svc = rag_router.get_rag_service()
+                    assert doc_svc.embedding_service is search_svc.embedding_service
+                    assert rag_svc.vector_search_service is search_svc
+                    assert rag_svc.chat_service is main_module._chat_service
+                    res = lifespan_client.get("/health")
+                    assert res.status_code == 200
+                    assert res.json()["status"] == "healthy"
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
 
         assert llm_close_calls == 1
         assert emb_close_calls == 1

@@ -13,7 +13,6 @@ from typing import AsyncIterator
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 
 from app.chat_service import ChatService
 from app.config import get_settings
@@ -33,6 +32,7 @@ from app.routers import (
     conversations_router,
     document_chunks_router,
     documents_router,
+    health_router,
     rag_router,
     search_router,
     workspaces_router,
@@ -119,14 +119,15 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 # FastAPI application
 # ---------------------------------------------------------------------------
 
+settings = get_settings()
+
 app = FastAPI(
     title="AI Knowledge Platform Backend",
-    version="0.7.0",
+    version=settings.app_version,
     description="Backend API for the AI Knowledge Platform",
     lifespan=lifespan,
 )
 
-settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -135,6 +136,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
     expose_headers=["X-Conversation-Id"],
 )
+app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(workspaces_router)
 app.include_router(documents_router)
@@ -217,16 +219,6 @@ async def _handle_llm_error(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
-
-
-class HealthResponse(BaseModel):
-    status: str
-
-
-@app.get("/health", response_model=HealthResponse)
-def get_health() -> HealthResponse:
-    """Return application health status."""
-    return HealthResponse(status="ok")
 
 
 @app.post(

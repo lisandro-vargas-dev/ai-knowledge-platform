@@ -21,6 +21,14 @@ class Settings(BaseSettings):
 
     # --- General ---
     app_name: str = "AI Knowledge Platform Backend"
+    app_version: str = Field(
+        default="1.0.0",
+        description="Application semantic version.",
+    )
+    environment: str = Field(
+        default="development",
+        description="Deployment environment name (e.g., development, production).",
+    )
     debug: bool = False
     cors_origins: list[str] = Field(
         default=["http://localhost:5173", "http://127.0.0.1:5173"],
