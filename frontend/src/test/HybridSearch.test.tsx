@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Header } from '../components/Header';
 import { MessageItem } from '../components/MessageItem';
+import { AuthProvider } from '../context/AuthContext';
 import type { UIMessage } from '../types/chat';
 
 describe('Header Search Mode Selector', () => {
@@ -10,17 +11,19 @@ describe('Header Search Mode Selector', () => {
     const onSelectSearchMode = vi.fn();
 
     render(
-      <Header
-        healthStatus="online"
-        onRefreshHealth={vi.fn()}
-        activeModel="gpt-4o-mini"
-        totalTokensUsed={0}
-        isSettingsOpen={false}
-        onToggleSettings={vi.fn()}
-        onClearChat={vi.fn()}
-        hasMessages={false}
-        onSelectSearchMode={onSelectSearchMode}
-      />,
+      <AuthProvider>
+        <Header
+          healthStatus="online"
+          onRefreshHealth={vi.fn()}
+          activeModel="gpt-4o-mini"
+          totalTokensUsed={0}
+          isSettingsOpen={false}
+          onToggleSettings={vi.fn()}
+          onClearChat={vi.fn()}
+          hasMessages={false}
+          onSelectSearchMode={onSelectSearchMode}
+        />
+      </AuthProvider>,
     );
 
     const hybridBtn = screen.getByRole('button', { name: 'Hybrid' });

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
+from app.dependencies import get_authorized_workspace, get_current_active_user
+from app.models.user import User
 from app.models.workspace import Workspace
 from app.schemas.workspace import (
     WorkspaceCreate,
@@ -36,11 +38,13 @@ router = APIRouter(
 async def create_workspace(
     payload: WorkspaceCreate,
     session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
 ) -> Workspace:
-    """Create a new workspace with name and optional description."""
+    """Create a new workspace owned by the authenticated user."""
     workspace = Workspace(
         name=payload.name,
         description=payload.description,
+        owner_id=current_user.id,
     )
     session.add(workspace)
     await session.flush()
@@ -57,15 +61,25 @@ async def list_workspaces(
     limit: int = Query(default=50, ge=1, le=100, description="Items per page"),
     offset: int = Query(default=0, ge=0, description="Items to skip"),
     session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
 ) -> WorkspaceListResponse:
-    """List all workspaces with optional pagination."""
+    """List workspaces visible to the authenticated user with pagination."""
     count_query = select(func.count(Workspace.id))
+    query = select(Workspace)
+
+    if current_user.role != "admin":
+        ownership_filter = or_(
+            Workspace.owner_id == current_user.id,
+            Workspace.owner_id.is_(None),
+        )
+        count_query = count_query.where(ownership_filter)
+        query = query.where(ownership_filter)
+
     total_result = await session.execute(count_query)
     total = total_result.scalar_one()
 
     query = (
-        select(Workspace)
-        .order_by(Workspace.created_at.desc())
+        query.order_by(Workspace.created_at.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -88,15 +102,10 @@ async def list_workspaces(
 async def get_workspace(
     workspace_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
 ) -> Workspace:
     """Retrieve an existing workspace by its unique identifier."""
-    workspace = await session.get(Workspace, workspace_id)
-    if workspace is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{workspace_id}' not found.",
-        )
-    return workspace
+    return await get_authorized_workspace(workspace_id, session, current_user)
 
 
 @router.patch(
@@ -108,14 +117,10 @@ async def update_workspace(
     workspace_id: uuid.UUID,
     payload: WorkspaceUpdate,
     session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
 ) -> Workspace:
     """Update name or description of an existing workspace."""
-    workspace = await session.get(Workspace, workspace_id)
-    if workspace is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{workspace_id}' not found.",
-        )
+    workspace = await get_authorized_workspace(workspace_id, session, current_user)
     if payload.name is not None:
         workspace.name = payload.name
     if payload.description is not None:
@@ -133,13 +138,9 @@ async def update_workspace(
 async def delete_workspace(
     workspace_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
+    current_user: User = Depends(get_current_active_user),
 ) -> None:
     """Delete a workspace and cascade-delete all associated documents."""
-    workspace = await session.get(Workspace, workspace_id)
-    if workspace is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{workspace_id}' not found.",
-        )
+    workspace = await get_authorized_workspace(workspace_id, session, current_user)
     await session.delete(workspace)
     await session.flush()

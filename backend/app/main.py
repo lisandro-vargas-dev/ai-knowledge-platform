@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from app.chat_service import ChatService
 from app.config import Settings, get_settings
 from app.db.session import dispose_engine
+from app.dependencies import get_current_active_user
 from app.exceptions import (
     LLMAuthenticationError,
     LLMError,
@@ -26,7 +27,9 @@ from app.exceptions import (
     LLMTimeoutError,
 )
 from app.llm_client import OpenAIClient
+from app.models.user import User
 from app.routers import (
+    auth_router,
     conversations_router,
     document_chunks_router,
     documents_router,
@@ -132,6 +135,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "Accept", "Cache-Control"],
     expose_headers=["X-Conversation-Id"],
 )
+app.include_router(auth_router)
 app.include_router(workspaces_router)
 app.include_router(documents_router)
 app.include_router(document_chunks_router)
@@ -238,6 +242,7 @@ def get_health() -> HealthResponse:
 )
 async def create_chat_completion(
     body: ChatCompletionRequest,
+    current_user: User = Depends(get_current_active_user),
     service: ChatService = Depends(_get_chat_service),
 ) -> ChatCompletionResponse:
     """Generate a chat completion via the configured LLM provider.

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.user import User
     from app.models.workspace import Workspace
 
 
@@ -33,6 +34,12 @@ class Conversation(Base):
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
     )
     workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True),
@@ -60,6 +67,10 @@ class Conversation(Base):
         server_default=func.now(),
     )
 
+    owner: Mapped[Optional[User]] = relationship(
+        "User",
+        back_populates="conversations",
+    )
     workspace: Mapped[Optional[Workspace]] = relationship(
         "Workspace",
         back_populates="conversations",

@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
+from app.dependencies import get_authorized_workspace, get_current_active_user
+from app.models.user import User
 from app.schemas.search import (
     VectorSearchRequest,
     VectorSearchResponse,
@@ -68,8 +70,10 @@ async def search_workspace_chunks(
     body: VectorSearchRequest,
     session: AsyncSession = Depends(get_db_session),
     service: HybridSearchService = Depends(get_hybrid_search_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> VectorSearchResponse:
     """Execute hybrid, semantic, or lexical search across indexed workspace documents."""
+    await get_authorized_workspace(workspace_id, session, current_user)
     resolved_mode = (
         body.search_mode
         if "search_mode" in body.model_fields_set

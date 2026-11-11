@@ -86,9 +86,12 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import StaticPool
 
+from app.core.security import hash_password
 from app.db.base import Base
 from app.db.session import get_db_session
+from app.dependencies import get_current_active_user
 from app.main import app
+from app.models.user import User
 
 
 @event.listens_for(Engine, "connect")
@@ -179,11 +182,31 @@ async def db_session(db_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, Non
         yield session
 
 
+_DEFAULT_TEST_USER_HASH = hash_password("TestPassword123!")
+
+
 @pytest.fixture
-async def async_client(
+async def test_user(db_session: AsyncSession) -> User:
+    """Create and persist a default active user for authenticated integration tests."""
+    user = User(
+        email="testuser@example.com",
+        hashed_password=_DEFAULT_TEST_USER_HASH,
+        role="user",
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.commit()
+    await db_session.refresh(user)
+    # Detach from db_session so subsequent rollbacks or expire_all() never expire loaded fields.
+    db_session.expunge(user)
+    return user
+
+
+@pytest.fixture
+async def raw_async_client(
     db_session: AsyncSession,
 ) -> AsyncGenerator[AsyncClient, None]:
-    """Provide an AsyncClient wired with the test in-memory database."""
+    """Provide an unauthenticated AsyncClient wired only with the test database."""
 
     async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
         try:
@@ -199,4 +222,33 @@ async def async_client(
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client
 
+    app.dependency_overrides.pop(get_db_session, None)
+
+
+@pytest.fixture
+async def async_client(
+    db_session: AsyncSession,
+    test_user: User,
+) -> AsyncGenerator[AsyncClient, None]:
+    """Provide an authenticated AsyncClient wired with the test in-memory database."""
+
+    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
+        try:
+            yield db_session
+            await db_session.commit()
+        except Exception:
+            await db_session.rollback()
+            raise
+
+    async def _override_get_current_active_user() -> User:
+        return test_user
+
+    app.dependency_overrides[get_db_session] = _override_get_db_session
+    app.dependency_overrides[get_current_active_user] = _override_get_current_active_user
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        yield client
+
+    app.dependency_overrides.pop(get_current_active_user, None)
     app.dependency_overrides.pop(get_db_session, None)

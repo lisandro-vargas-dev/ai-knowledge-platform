@@ -424,6 +424,7 @@ class RAGService:
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
         search_mode: str | None = None,
+        owner_id: uuid.UUID | None = None,
     ) -> tuple[
         uuid.UUID,
         list[RAGSourceCitation],
@@ -479,6 +480,7 @@ class RAGService:
             conversation = await conversation_service.create_conversation(
                 db=session,
                 workspace_id=workspace_id,
+                owner_id=owner_id,
             )
 
         await conversation_service.save_message(
@@ -513,6 +515,7 @@ class RAGService:
         workspace_id: uuid.UUID,
         request: RAGQueryRequest,
         search_mode: str | None = None,
+        owner_id: uuid.UUID | None = None,
     ) -> tuple[
         uuid.UUID,
         list[RAGSourceCitation],
@@ -532,6 +535,7 @@ class RAGService:
             workspace_id=workspace_id,
             request=request,
             search_mode=search_mode,
+            owner_id=owner_id,
         )
         return conversation_id, sources, messages, session_factory
 

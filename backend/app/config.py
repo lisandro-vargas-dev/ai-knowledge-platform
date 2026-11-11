@@ -135,6 +135,22 @@ class Settings(BaseSettings):
         description="Weight for lexical BM25 search rankings in RRF.",
     )
 
+    # --- Security / JWT ---
+    jwt_secret_key: str = Field(
+        default="dev-insecure-secret-key-change-in-prod-0987654321",
+        min_length=16,
+        description="HMAC secret key for signing JWT access tokens. Override in production.",
+    )
+    jwt_algorithm: str = Field(
+        default="HS256",
+        description="JWT signing algorithm (HS256).",
+    )
+    jwt_access_token_expire_minutes: int = Field(
+        default=1440,
+        ge=1,
+        description="Lifetime in minutes for issued JWT access tokens (default 24h).",
+    )
+
     @property
     def HYBRID_SEARCH_ENABLED(self) -> bool:
         """Uppercase alias for hybrid_search_enabled."""

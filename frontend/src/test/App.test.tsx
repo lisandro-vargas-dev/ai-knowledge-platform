@@ -3,9 +3,38 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import * as apiClient from '../api/client';
-import { ApiError } from '../api/client';
+import { AUTH_TOKEN_STORAGE_KEY, ApiError } from '../api/client';
+import { AuthProvider } from '../context/AuthContext';
+import * as authApi from '../services/authApi';
 import * as conversationApi from '../services/conversationApi';
 import * as documentApi from '../services/documentApi';
+
+vi.mock('../services/authApi', () => ({
+  login: vi.fn(),
+  register: vi.fn(),
+  getCurrentUser: vi.fn(),
+}));
+
+const MOCK_AUTH_USER = {
+  id: 'user-test-1',
+  email: 'testuser@example.com',
+  role: 'user',
+  is_active: true,
+  created_at: '2026-11-11T00:00:00Z',
+};
+
+function renderApp() {
+  return render(
+    <AuthProvider>
+      <App />
+    </AuthProvider>,
+  );
+}
+
+function seedAuthenticatedSession() {
+  window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test-jwt-token');
+  vi.mocked(authApi.getCurrentUser).mockResolvedValue(MOCK_AUTH_USER);
+}
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
@@ -44,6 +73,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    seedAuthenticatedSession();
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [],
       total: 0,
@@ -59,7 +89,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   it('checks /health on mount and displays "Backend Online" when healthy, and "Backend Offline" when it fails', async () => {
     vi.mocked(apiClient.checkHealth).mockResolvedValueOnce({ status: 'ok' });
 
-    render(<App />);
+    renderApp();
 
     // Initial check should succeed
     await waitFor(() => {
@@ -93,7 +123,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
     });
     vi.mocked(apiClient.createChatCompletion).mockReturnValueOnce(completionPromise as any);
 
-    render(<App />);
+    renderApp();
 
     // Verify empty state is rendered
     expect(screen.getByTestId('empty-state')).toBeInTheDocument();
@@ -154,7 +184,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
         usage: { prompt_tokens: 35, completion_tokens: 10, total_tokens: 45 },
       });
 
-    render(<App />);
+    renderApp();
 
     // Open settings panel
     const settingsToggle = screen.getByRole('button', { name: /settings/i });
@@ -224,7 +254,9 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
       new ApiError(401, 'Authentication failed', 'Invalid API key provided', false),
     );
 
-    render(<App />);
+    renderApp();
+    await screen.findByText('Backend Online');
+    await screen.findByTestId('header-user-email');
 
     const input = screen.getByLabelText(/chat input/i);
     await userEvent.type(input, 'Hello AI{enter}');
@@ -292,7 +324,9 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
       usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
     });
 
-    render(<App />);
+    renderApp();
+    await screen.findByText('Backend Online');
+    await screen.findByTestId('header-user-email');
 
     const input = screen.getByLabelText(/chat input/i);
     await userEvent.type(input, 'Please help me{enter}');
@@ -326,7 +360,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
     });
 
-    render(<App />);
+    renderApp();
 
     await userEvent.click(screen.getByRole('button', { name: /settings/i }));
 
@@ -364,6 +398,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    seedAuthenticatedSession();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -394,7 +429,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
       },
     );
 
-    render(<App />);
+    renderApp();
 
     const selector = await screen.findByLabelText(/workspace selector/i);
     await waitFor(() => {
@@ -458,7 +493,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
       },
     );
 
-    render(<App />);
+    renderApp();
 
     await waitFor(() => {
       expect(screen.getByRole('option', { name: 'RAG: Astronomy Docs' })).toBeInTheDocument();
@@ -497,6 +532,7 @@ describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistenc
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    seedAuthenticatedSession();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -559,7 +595,7 @@ describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistenc
       ],
     });
 
-    render(<App />);
+    renderApp();
 
     const threadBtn = await screen.findByRole('button', { name: /Saved Mars Thread/i });
     await userEvent.click(threadBtn);
@@ -604,7 +640,7 @@ describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistenc
         options?.onDone?.({ finish_reason: 'stop' });
       });
 
-    render(<App />);
+    renderApp();
 
     const selector = await screen.findByLabelText(/workspace selector/i);
     await waitFor(() => {
@@ -642,6 +678,7 @@ describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citati
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    seedAuthenticatedSession();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -689,7 +726,7 @@ describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citati
       },
     );
 
-    const { unmount } = render(<App />);
+    const { unmount } = renderApp();
 
     // Defaults to Hybrid
     const hybridBtn = screen.getByRole('button', { name: 'Hybrid' });
@@ -702,7 +739,7 @@ describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citati
     expect(window.localStorage.getItem('ai_knowledge_platform_search_mode')).toBe('lexical');
 
     unmount();
-    render(<App />);
+    renderApp();
     expect(screen.getByRole('button', { name: 'Lexical' })).toHaveAttribute('aria-pressed', 'true');
 
     // Select workspace and send RAG query
@@ -736,6 +773,7 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    seedAuthenticatedSession();
     vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
     vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
       items: [
@@ -785,7 +823,7 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
   });
 
   it('opens DocumentManagerModal from Header with document count badge and launches ChunkViewerModal', async () => {
-    render(<App />);
+    renderApp();
 
     const manageDocsBtn = screen.getByTestId('manage-documents-button');
     expect(manageDocsBtn).toBeDisabled();
@@ -877,7 +915,7 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
       new ApiError(404, "Document 'doc-removed-99' not found.", "Document 'doc-removed-99' not found.", false),
     );
 
-    render(<App />);
+    renderApp();
 
     const threadBtn = await screen.findByRole('button', { name: /Mixed Citations Thread/i });
     await userEvent.click(threadBtn);
@@ -908,5 +946,79 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
       expect(screen.getByTestId('chunk-viewer-modal')).toBeInTheDocument();
     });
     expect(screen.getByText(/Chunks — architecture\.md/)).toBeInTheDocument();
+  });
+});
+
+describe('AI Knowledge Platform Frontend — Milestone 13 Auth Flow & Tenant Reset', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-auth-1',
+          name: 'Private Tenant WS',
+          description: null,
+          created_at: '2026-11-11T00:00:00Z',
+          updated_at: '2026-11-11T00:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([
+      {
+        id: 'conv-auth-1',
+        workspace_id: 'ws-auth-1',
+        title: 'Private Thread',
+        created_at: '2026-11-11T00:00:00Z',
+        updated_at: '2026-11-11T00:00:00Z',
+      },
+    ]);
+  });
+
+  it('signs in via AuthModal, loads tenant workspaces/conversations, and clears data on Logout', async () => {
+    vi.mocked(authApi.login).mockResolvedValueOnce({
+      access_token: 'jwt-tenant-1',
+      token_type: 'bearer',
+      user: MOCK_AUTH_USER,
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend Online')).toBeInTheDocument();
+    });
+
+    // Unauthenticated boot skips tenant fetches and renders Sign In button
+    expect(screen.getByTestId('signin-button')).toBeInTheDocument();
+    expect(apiClient.listWorkspaces).not.toHaveBeenCalled();
+    expect(conversationApi.listConversations).not.toHaveBeenCalled();
+
+    // Open AuthModal and sign in
+    await userEvent.click(screen.getByTestId('signin-button'));
+    expect(screen.getByTestId('auth-modal')).toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText(/^email$/i), 'testuser@example.com');
+    await userEvent.type(screen.getByLabelText(/^password$/i), 'ValidPass123!');
+    await userEvent.click(screen.getByTestId('auth-submit-button'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('header-user-email')).toHaveTextContent('testuser@example.com');
+    });
+
+    // Tenant data loads automatically after login
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'RAG: Private Tenant WS' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Private Thread/i })).toBeInTheDocument();
+    });
+
+    // Logout clears tenant data and reverts Header to Sign In
+    await userEvent.click(screen.getByTestId('logout-button'));
+    expect(screen.getByTestId('signin-button')).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'RAG: Private Tenant WS' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Private Thread/i })).not.toBeInTheDocument();
   });
 });

@@ -12,6 +12,103 @@ import type {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
+export const AUTH_TOKEN_STORAGE_KEY = 'ai_knowledge_platform_token';
+export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
+
+export interface ApiFetchOptions extends RequestInit {
+  skipAuth?: boolean;
+  skipUnauthorizedBroadcast?: boolean;
+}
+
+export function getStoredToken(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+      return token && token.trim() ? token : null;
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return null;
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    }
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+}
+
+export function clearStoredToken(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage delete errors in restricted environments.
+  }
+}
+
+export function broadcastUnauthorized(detail = 'Session expired'): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT, { detail: { message: detail } }));
+    }
+  } catch {
+    // Ignore event dispatch errors in non-DOM test environments.
+  }
+}
+
+function mergeAuthorizationHeader(
+  existing: HeadersInit | undefined,
+  token: string,
+): HeadersInit {
+  if (!existing) {
+    return { Authorization: `Bearer ${token}` };
+  }
+  if (existing instanceof Headers) {
+    const merged = new Headers(existing);
+    if (!merged.has('Authorization')) {
+      merged.set('Authorization', `Bearer ${token}`);
+    }
+    return merged;
+  }
+  if (Array.isArray(existing)) {
+    const hasAuth = existing.some(([key]) => key.toLowerCase() === 'authorization');
+    return hasAuth ? existing : [...existing, ['Authorization', `Bearer ${token}`]];
+  }
+  const hasAuth = Object.keys(existing).some((key) => key.toLowerCase() === 'authorization');
+  return hasAuth ? existing : { ...existing, Authorization: `Bearer ${token}` };
+}
+
+export async function apiFetch(input: string, options?: ApiFetchOptions): Promise<Response> {
+  const { skipAuth = false, skipUnauthorizedBroadcast = false, ...rest } = options ?? {};
+  const token = skipAuth ? null : getStoredToken();
+
+  let fetchInit: RequestInit | undefined;
+  if (options === undefined) {
+    fetchInit = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
+  } else if (token) {
+    fetchInit = {
+      ...rest,
+      headers: mergeAuthorizationHeader(rest.headers, token),
+    };
+  } else {
+    const hasKeys = Object.keys(rest).length > 0;
+    fetchInit = hasKeys ? rest : undefined;
+  }
+
+  const response = await fetch(input, fetchInit);
+  if (response.status === 401 && !skipUnauthorizedBroadcast) {
+    clearStoredToken();
+    broadcastUnauthorized();
+  }
+  return response;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string | null;
@@ -109,7 +206,7 @@ export async function createChatCompletion(
 ): Promise<ChatCompletionResponse> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/chat/completions`, {
+    response = await apiFetch(`${API_BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -144,7 +241,7 @@ export async function listWorkspaces(
 ): Promise<WorkspaceListResponse> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/workspaces?limit=${limit}&offset=${offset}`);
+    response = await apiFetch(`${API_BASE_URL}/workspaces?limit=${limit}&offset=${offset}`);
   } catch (err) {
     throw new ApiError(
       0,
@@ -285,7 +382,7 @@ export async function streamRAGResponse(
 
   let response: Response;
   try {
-    response = await fetch(
+    response = await apiFetch(
       `${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/rag/stream`,
       {
         method: 'POST',

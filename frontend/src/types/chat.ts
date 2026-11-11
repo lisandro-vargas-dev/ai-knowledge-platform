@@ -105,6 +105,7 @@ export type StreamCallbacks = StreamRAGOptions;
 
 export interface WorkspaceItem {
   id: string;
+  owner_id?: string | null;
   name: string;
   description?: string | null;
   created_at: string;

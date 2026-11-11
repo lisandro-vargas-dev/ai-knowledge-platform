@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -29,6 +29,7 @@ async def create_conversation(
     db: AsyncSession,
     title: str | None = None,
     workspace_id: uuid.UUID | None = None,
+    owner_id: uuid.UUID | None = None,
 ) -> Conversation:
     """Create and persist a new conversation, validating workspace if provided."""
     if workspace_id is not None:
@@ -51,6 +52,7 @@ async def create_conversation(
     conversation = Conversation(
         title=clean_title,
         workspace_id=workspace_id,
+        owner_id=owner_id,
         created_at=now,
         updated_at=now,
     )
@@ -85,11 +87,27 @@ async def list_conversations(
     workspace_id: uuid.UUID | None = None,
     limit: int = 50,
     offset: int = 0,
+    owner_id: uuid.UUID | None = None,
+    is_admin: bool = False,
 ) -> list[Conversation]:
     """List conversations ordered by most recently updated."""
     stmt = select(Conversation)
     if workspace_id is not None:
         stmt = stmt.where(Conversation.workspace_id == workspace_id)
+
+    if owner_id is not None and not is_admin:
+        owner_ok = or_(
+            Conversation.owner_id == owner_id,
+            Conversation.owner_id.is_(None),
+        )
+        workspace_ok = or_(
+            Conversation.workspace_id.is_(None),
+            Workspace.owner_id == owner_id,
+            Workspace.owner_id.is_(None),
+        )
+        stmt = stmt.outerjoin(
+            Workspace, Conversation.workspace_id == Workspace.id
+        ).where(and_(owner_ok, workspace_ok))
 
     stmt = (
         stmt.order_by(Conversation.updated_at.desc(), Conversation.created_at.desc())

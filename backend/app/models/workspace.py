@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import DateTime, String, Text, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -14,6 +14,7 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.conversation import Conversation
     from app.models.document import Document
+    from app.models.user import User
 
 
 class Workspace(Base):
@@ -25,6 +26,12 @@ class Workspace(Base):
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
     )
     name: Mapped[str] = mapped_column(
         String(255),
@@ -50,6 +57,10 @@ class Workspace(Base):
         server_default=func.now(),
     )
 
+    owner: Mapped[Optional[User]] = relationship(
+        "User",
+        back_populates="workspaces",
+    )
     documents: Mapped[List[Document]] = relationship(
         "Document",
         back_populates="workspace",

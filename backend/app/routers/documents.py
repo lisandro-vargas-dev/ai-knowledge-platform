@@ -18,7 +18,9 @@ from fastapi import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
+from app.dependencies import get_authorized_workspace, get_current_active_user
 from app.models.document import Document
+from app.models.user import User
 from app.schemas.document import (
     DocumentChunkListResponse,
     DocumentChunkResponse,
@@ -142,12 +144,14 @@ async def upload_document(
     files: Optional[list[UploadFile]] = File(default=None),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> DocumentResponse | list[DocumentResponse]:
     """Upload one or multiple TXT, Markdown, or PDF documents.
 
     Preserves single-object response when uploading a single ``file`` field,
     and returns a list when uploading via ``files`` or multiple ``file`` parts.
     """
+    await get_authorized_workspace(workspace_id, session, current_user)
     is_batch = files is not None
     uploads: list[UploadFile] = []
     if files:
@@ -209,8 +213,10 @@ async def list_documents(
     offset: int = Query(default=0, ge=0, description="Items to skip"),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> DocumentListResponse:
     """Retrieve all documents within the specified workspace."""
+    await get_authorized_workspace(workspace_id, session, current_user)
     rows, total = await service.list_documents_with_stats(
         workspace_id=workspace_id,
         session=session,
@@ -243,8 +249,10 @@ async def get_document(
     document_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> DocumentDetailResponse:
     """Retrieve metadata, processing status, and chunk count for a document."""
+    await get_authorized_workspace(workspace_id, session, current_user)
     document, chunk_count = await service.get_document(
         workspace_id=workspace_id,
         document_id=document_id,
@@ -271,8 +279,10 @@ async def get_workspace_document_chunks(
     offset: int = Query(default=0, ge=0, description="Items to skip"),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> DocumentChunkListResponse:
     """Retrieve paginated text chunks belonging to a workspace document."""
+    await get_authorized_workspace(workspace_id, session, current_user)
     chunks, total = await service.get_workspace_document_chunks(
         workspace_id=workspace_id,
         document_id=document_id,
@@ -298,8 +308,10 @@ async def delete_document(
     document_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> None:
     """Delete a document, cascading deletion to all its chunks."""
+    await get_authorized_workspace(workspace_id, session, current_user)
     await service.delete_document(
         workspace_id=workspace_id,
         document_id=document_id,
@@ -322,8 +334,22 @@ async def inspect_document_chunks(
     ),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> DocumentChunksResponse:
     """Return paginated document chunks for inspection without embedding payloads."""
+    if workspace_id is not None:
+        await get_authorized_workspace(workspace_id, session, current_user)
+
+    document = await session.get(Document, document_id)
+    if document is None or (
+        workspace_id is not None and document.workspace_id != workspace_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{document_id}' not found.",
+        )
+
+    await get_authorized_workspace(document.workspace_id, session, current_user)
     return await service.get_document_chunks(
         db=session,
         document_id=document_id,

@@ -7,6 +7,7 @@ no real provider calls are made.
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ from openai.types.completion_usage import CompletionUsage
 import app.main as main_module
 from app.chat_service import ChatService
 from app.config import Settings
+from app.dependencies import get_current_active_user
 from app.exceptions import (
     LLMAuthenticationError,
     LLMInvalidRequestError,
@@ -26,6 +28,7 @@ from app.exceptions import (
 )
 from app.llm_client import OpenAIClient
 from app.main import app
+from app.models.user import User
 
 
 # ---------------------------------------------------------------------------
@@ -82,9 +85,19 @@ def mock_service():
 
 @pytest.fixture()
 def client():
-    """Create a TestClient that does NOT trigger lifespan (to avoid
-    real OpenAI client instantiation)."""
-    return TestClient(app, raise_server_exceptions=False)
+    """Create a TestClient with auth override that does NOT trigger lifespan."""
+    dummy_user = User(
+        id=uuid.uuid4(),
+        email="api-client@example.com",
+        hashed_password="not-used-in-mock-test",
+        role="user",
+        is_active=True,
+    )
+    app.dependency_overrides[get_current_active_user] = lambda: dummy_user
+    try:
+        yield TestClient(app, raise_server_exceptions=False)
+    finally:
+        app.dependency_overrides.pop(get_current_active_user, None)
 
 
 # ---------------------------------------------------------------------------

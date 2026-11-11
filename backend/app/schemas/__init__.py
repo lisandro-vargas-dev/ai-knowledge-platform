@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from app.schemas.auth import (
+    TokenResponse,
+    UserCreate,
+    UserLogin,
+    UserRead,
+)
 from app.schemas.chat import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -70,7 +76,11 @@ __all__ = [
     "RAGQueryRequest",
     "RAGResponse",
     "RAGSourceCitation",
+    "TokenResponse",
     "UsageInfo",
+    "UserCreate",
+    "UserLogin",
+    "UserRead",
     "VectorSearchRequest",
     "VectorSearchResponse",
     "VectorSearchResultItem",

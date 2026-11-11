@@ -508,6 +508,21 @@ export function useChat() {
     startNewChat();
   }, [startNewChat]);
 
+  const resetSessionData = useCallback(() => {
+    conversationLoadSeqRef.current += 1;
+    conversationsListSeqRef.current += 1;
+    stopGeneration();
+    setIsLoadingConversation(false);
+    setIsLoadingConversations(false);
+    setWorkspaces([]);
+    setSelectedWorkspaceId('');
+    setConversations([]);
+    setActiveConversationId(null);
+    setMessages([]);
+    setError(null);
+    setLastFailedInput(null);
+  }, [stopGeneration]);
+
   const dismissError = useCallback(() => {
     setError(null);
   }, []);
@@ -555,6 +570,7 @@ export function useChat() {
     stopGeneration,
     retryLastMessage,
     clearChat,
+    resetSessionData,
     dismissError,
     updateSettings,
   };

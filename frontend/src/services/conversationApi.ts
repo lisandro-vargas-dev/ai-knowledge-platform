@@ -1,4 +1,4 @@
-import { ApiError, parseErrorResponse } from '../api/client';
+import { ApiError, apiFetch, parseErrorResponse } from '../api/client';
 import type {
   ChatMessage,
   Conversation,
@@ -12,7 +12,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    response = await apiFetch(`${API_BASE_URL}${path}`, init);
   } catch (err) {
     throw new ApiError(
       0,

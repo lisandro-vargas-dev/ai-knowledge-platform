@@ -38,6 +38,9 @@ class TestSettings:
         assert settings.DENSE_WEIGHT == 0.7
         assert settings.lexical_weight == 0.3
         assert settings.LEXICAL_WEIGHT == 0.3
+        assert settings.jwt_algorithm == "HS256"
+        assert settings.jwt_access_token_expire_minutes == 1440
+        assert len(settings.jwt_secret_key) >= 16
 
     def test_env_override(self, monkeypatch) -> None:
         """Settings should pick up values from environment variables."""
@@ -55,6 +58,9 @@ class TestSettings:
         monkeypatch.setenv("RRF_K", "40")
         monkeypatch.setenv("DENSE_WEIGHT", "0.6")
         monkeypatch.setenv("LEXICAL_WEIGHT", "0.4")
+        monkeypatch.setenv("JWT_SECRET_KEY", "custom-super-secret-jwt-key-123456")
+        monkeypatch.setenv("JWT_ALGORITHM", "HS256")
+        monkeypatch.setenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "60")
 
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
@@ -79,6 +85,9 @@ class TestSettings:
         assert settings.DENSE_WEIGHT == 0.6
         assert settings.lexical_weight == 0.4
         assert settings.LEXICAL_WEIGHT == 0.4
+        assert settings.jwt_secret_key == "custom-super-secret-jwt-key-123456"
+        assert settings.jwt_algorithm == "HS256"
+        assert settings.jwt_access_token_expire_minutes == 60
 
     def test_extra_vars_ignored(self, monkeypatch) -> None:
         """Unknown environment variables should be silently ignored."""

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { checkHealth } from './api/client';
+import { AuthModal } from './components/Auth/AuthModal';
 import { Header } from './components/Header';
 import { SettingsPanel } from './components/SettingsPanel';
 import { MessageList } from './components/MessageList';
@@ -8,10 +9,16 @@ import { ChatInput } from './components/ChatInput';
 import { ConversationList } from './components/Sidebar/ConversationList';
 import { DocumentManagerModal } from './components/Documents/DocumentManagerModal';
 import { ChunkViewerModal } from './components/Documents/ChunkViewerModal';
+import { useAuth } from './context/useAuth';
 import { useChat } from './hooks/useChat';
 import { DEFAULT_CHUNK_PAGE_SIZE, useDocuments } from './hooks/useDocuments';
 
 export default function App() {
+  const {
+    isAuthenticated,
+    sessionExpiredMessage,
+    clearSessionExpiredMessage,
+  } = useAuth();
   const {
     messages,
     isLoading,
@@ -39,6 +46,7 @@ export default function App() {
     stopGeneration,
     retryLastMessage,
     clearChat,
+    resetSessionData,
     dismissError,
     updateSettings,
   } = useChat();
@@ -47,6 +55,10 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isDocumentsOpen, setIsDocumentsOpen] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+
+  const selectedWorkspaceIdRef = useRef(selectedWorkspaceId);
+  const wasAuthenticatedRef = useRef(isAuthenticated);
 
   const {
     documents,
@@ -85,27 +97,38 @@ export default function App() {
     setHealthStatus('checking');
     const nextStatus = await fetchHealthStatus();
     setHealthStatus(nextStatus);
-    if (nextStatus === 'online') {
-      void refreshWorkspaces();
-      void refreshConversations(selectedWorkspaceId || undefined);
-    }
-  }, [fetchHealthStatus, refreshWorkspaces, refreshConversations, selectedWorkspaceId]);
+  }, [fetchHealthStatus]);
+
+  useEffect(() => {
+    selectedWorkspaceIdRef.current = selectedWorkspaceId;
+  }, [selectedWorkspaceId]);
 
   useEffect(() => {
     let active = true;
     void fetchHealthStatus().then((nextStatus) => {
       if (active) {
         setHealthStatus(nextStatus);
-        if (nextStatus === 'online') {
-          void refreshWorkspaces();
-          void refreshConversations();
-        }
       }
     });
     return () => {
       active = false;
     };
-  }, [fetchHealthStatus, refreshWorkspaces, refreshConversations]);
+  }, [fetchHealthStatus]);
+
+  useEffect(() => {
+    if (healthStatus === 'online' && isAuthenticated) {
+      void refreshWorkspaces();
+      void refreshConversations(selectedWorkspaceIdRef.current || undefined);
+    }
+  }, [healthStatus, isAuthenticated, refreshWorkspaces, refreshConversations]);
+
+  useEffect(() => {
+    if (wasAuthenticatedRef.current && !isAuthenticated) {
+      resetSessionData();
+      setIsDocumentsOpen(false);
+    }
+    wasAuthenticatedRef.current = isAuthenticated;
+  }, [isAuthenticated, resetSessionData]);
 
   return (
     <div className="h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white overflow-hidden">
@@ -128,6 +151,7 @@ export default function App() {
         isStreaming={isStreaming}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
       />
 
       <SettingsPanel
@@ -221,6 +245,14 @@ export default function App() {
           }}
         />
       )}
+
+      <AuthModal
+        isOpen={isAuthModalOpen || Boolean(sessionExpiredMessage)}
+        onClose={() => {
+          setIsAuthModalOpen(false);
+          clearSessionExpiredMessage();
+        }}
+      />
     </div>
   );
 }

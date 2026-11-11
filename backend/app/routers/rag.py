@@ -13,6 +13,12 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
+from app.dependencies import (
+    get_authorized_conversation,
+    get_authorized_workspace,
+    get_current_active_user,
+)
+from app.models.user import User
 from app.schemas.rag import RAGQueryRequest, RAGResponse
 from app.services.rag_service import RAGService
 
@@ -77,8 +83,12 @@ async def query_workspace_rag(
     body: RAGQueryRequest,
     session: AsyncSession = Depends(get_db_session),
     service: RAGService = Depends(get_rag_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> RAGResponse:
     """Execute grounded question answering over indexed workspace documents."""
+    await get_authorized_workspace(workspace_id, session, current_user)
+    if body.conversation_id is not None:
+        await get_authorized_conversation(body.conversation_id, session, current_user)
     search_mode = body.search_mode if "search_mode" in body.model_fields_set else None
     return await service.answer_question(
         session=session,
@@ -98,8 +108,12 @@ async def stream_workspace_rag(
     body: RAGQueryRequest,
     session: AsyncSession = Depends(get_db_session),
     service: RAGService = Depends(get_rag_service),
+    current_user: User = Depends(get_current_active_user),
 ) -> StreamingResponse:
     """Stream grounded workspace question answering as Server-Sent Events (SSE)."""
+    await get_authorized_workspace(workspace_id, session, current_user)
+    if body.conversation_id is not None:
+        await get_authorized_conversation(body.conversation_id, session, current_user)
     search_mode = body.search_mode if "search_mode" in body.model_fields_set else None
     (
         conversation_id,
@@ -113,6 +127,7 @@ async def stream_workspace_rag(
         workspace_id=workspace_id,
         request=body,
         search_mode=search_mode,
+        owner_id=current_user.id,
     )
     return _SafeStreamingResponse(
         service.stream_rag_events(

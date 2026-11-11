@@ -45,6 +45,7 @@ class WorkspaceResponse(BaseModel):
     """Serialized workspace response."""
 
     id: uuid.UUID
+    owner_id: Optional[uuid.UUID] = None
     name: str
     description: Optional[str] = None
     created_at: datetime

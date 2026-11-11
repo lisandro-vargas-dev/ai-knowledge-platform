@@ -1,4 +1,4 @@
-import { ApiError, parseErrorResponse } from '../api/client';
+import { ApiError, apiFetch, parseErrorResponse } from '../api/client';
 import type {
   DocumentChunksResponse,
   DocumentItem,
@@ -17,7 +17,7 @@ function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    response = await apiFetch(`${API_BASE_URL}${path}`, init);
   } catch (err) {
     if (isAbortError(err, init?.signal)) {
       throw err;
