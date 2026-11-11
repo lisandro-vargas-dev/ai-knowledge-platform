@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
+import logging
 import uuid
+from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,11 +16,33 @@ from app.db.session import get_db_session
 from app.schemas.rag import RAGQueryRequest, RAGResponse
 from app.services.rag_service import RAGService
 
+logger = logging.getLogger(__name__)
+
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+
+
+class _SafeStreamingResponse(StreamingResponse):
+    """StreamingResponse that deterministically closes its async body iterator on disconnect."""
+
+    async def stream_response(self, send: Any) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                with anyio.CancelScope(shield=True):
+                    try:
+                        close_res = aclose()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug(
+                            "Ignoring error closing SSE body iterator", exc_info=True
+                        )
 
 router = APIRouter(
     prefix="/workspaces/{workspace_id}/rag",
@@ -81,7 +107,7 @@ async def stream_workspace_rag(
         request=body,
         search_mode=search_mode,
     )
-    return StreamingResponse(
+    return _SafeStreamingResponse(
         service.stream_rag_events(
             sources=sources,
             messages=messages,

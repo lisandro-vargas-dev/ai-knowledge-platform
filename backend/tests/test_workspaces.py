@@ -5,9 +5,12 @@ from __future__ import annotations
 import uuid
 import pytest
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.models.conversation import ChatMessage, Conversation
 from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
 
 pytestmark = pytest.mark.anyio
@@ -217,3 +220,84 @@ class TestWorkspaceDeletion:
         doc2_db = await db_session.get(Document, doc2.id)
         assert doc1_db is None
         assert doc2_db is None
+
+    async def test_delete_workspace_across_fresh_session_cascades_and_detaches_conversations(
+        self, db_engine: AsyncEngine
+    ) -> None:
+        session_factory = async_sessionmaker(
+            bind=db_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+
+        async with session_factory() as s1:
+            ws = Workspace(name="Full Cascade WS")
+            s1.add(ws)
+            await s1.flush()
+
+            doc = Document(
+                workspace_id=ws.id,
+                filename="notes.txt",
+                file_type="txt",
+                status="indexed",
+            )
+            s1.add(doc)
+            await s1.flush()
+
+            chunk = DocumentChunk(
+                document_id=doc.id,
+                chunk_index=0,
+                content="Cascade test chunk content.",
+                char_count=27,
+                token_count=4,
+            )
+            s1.add(chunk)
+
+            conv = Conversation(workspace_id=ws.id, title="Detached Thread")
+            s1.add(conv)
+            await s1.flush()
+
+            msg = ChatMessage(
+                conversation_id=conv.id,
+                role="assistant",
+                content="Historical reply",
+                citations=[
+                    {
+                        "chunk_id": str(chunk.id),
+                        "document_id": str(doc.id),
+                        "document_name": "notes.txt",
+                        "chunk_index": 0,
+                        "content": "Cascade test chunk content.",
+                        "similarity_score": 0.9,
+                    }
+                ],
+            )
+            s1.add(msg)
+            await s1.commit()
+            ws_id, doc_id, conv_id = ws.id, doc.id, conv.id
+
+        # Delete workspace from a completely fresh session (unloaded relationships)
+        async with session_factory() as s2:
+            ws_to_delete = await s2.get(Workspace, ws_id)
+            assert ws_to_delete is not None
+            await s2.delete(ws_to_delete)
+            await s2.commit()
+
+        # Verify documents & chunks are gone, and conversation survives with workspace_id=None
+        async with session_factory() as s3:
+            assert await s3.get(Workspace, ws_id) is None
+            assert await s3.get(Document, doc_id) is None
+            remaining_chunks = (
+                await s3.execute(
+                    select(func.count(DocumentChunk.id)).where(
+                        DocumentChunk.document_id == doc_id
+                    )
+                )
+            ).scalar_one()
+            assert remaining_chunks == 0
+
+            detached_conv = await s3.get(Conversation, conv_id)
+            assert detached_conv is not None
+            assert detached_conv.workspace_id is None

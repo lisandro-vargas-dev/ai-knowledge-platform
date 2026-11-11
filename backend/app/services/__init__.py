@@ -11,6 +11,7 @@ from app.services.rag_service import RAGService
 from app.services.rerank_service import RerankService
 from app.services.text_chunker import ChunkItem, TextChunker
 from app.services.text_extractor import (
+    CorruptedDocumentError,
     EmptyDocumentError,
     ExtractedSection,
     TextExtractor,
@@ -20,6 +21,7 @@ from app.services.vector_search_service import SearchResult, VectorSearchService
 
 __all__ = [
     "ChunkItem",
+    "CorruptedDocumentError",
     "DocumentService",
     "EmbeddingService",
     "EmptyDocumentError",

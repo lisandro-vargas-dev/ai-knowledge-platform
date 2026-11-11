@@ -812,6 +812,11 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
       expect(screen.getByTestId('chunk-viewer-modal')).toBeInTheDocument();
     });
     expect(screen.getByText('System overview chunk zero.')).toBeInTheDocument();
-    expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith('doc-eng-1', 50, 0);
+    expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith(
+      'doc-eng-1',
+      50,
+      0,
+      expect.any(AbortSignal),
+    );
   });
 });

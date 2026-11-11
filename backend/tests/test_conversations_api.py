@@ -147,3 +147,75 @@ class TestConversationsAPI:
             f"/conversations/{created['id']}", json={"title": ""}
         )
         assert bad_patch.status_code == 422
+
+    async def test_historical_citations_remain_readable_after_document_and_workspace_deletion(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Citations Integrity WS"})
+        assert ws_res.status_code == 201
+        ws_id = ws_res.json()["id"]
+
+        up_res = await async_client.post(
+            f"/workspaces/{ws_id}/documents/upload",
+            files={"file": ("legacy_doc.txt", b"Historical chunk content.", "text/plain")},
+        )
+        assert up_res.status_code == 201
+        doc_id = up_res.json()["id"]
+
+        chunks_res = await async_client.get(f"/documents/{doc_id}/chunks")
+        assert chunks_res.status_code == 200
+        chunk_id = chunks_res.json()["chunks"][0]["id"]
+
+        conv_res = await async_client.post(
+            "/conversations",
+            json={"title": "Legacy Cited Thread", "workspace_id": ws_id},
+        )
+        assert conv_res.status_code == 201
+        conv_id = uuid.UUID(conv_res.json()["id"])
+
+        citations = [
+            {
+                "chunk_id": chunk_id,
+                "document_id": doc_id,
+                "document_name": "legacy_doc.txt",
+                "chunk_index": 0,
+                "content": "Historical chunk content.",
+                "similarity_score": 0.92,
+            }
+        ]
+        await conversation_service.save_message(
+            db_session, conv_id, role="user", content="Quote legacy doc"
+        )
+        await conversation_service.save_message(
+            db_session,
+            conv_id,
+            role="assistant",
+            content="Cited [Source 1].",
+            citations=citations,
+        )
+        await db_session.commit()
+
+        # Delete the cited document and verify conversation endpoints still return intact citations
+        del_doc = await async_client.delete(f"/workspaces/{ws_id}/documents/{doc_id}")
+        assert del_doc.status_code == 204
+
+        conv_after_doc_del = await async_client.get(f"/conversations/{conv_id}")
+        assert conv_after_doc_del.status_code == 200
+        assert conv_after_doc_del.json()["messages"][1]["citations"] == citations
+
+        msgs_after_doc_del = await async_client.get(f"/conversations/{conv_id}/messages")
+        assert msgs_after_doc_del.status_code == 200
+        assert msgs_after_doc_del.json()[1]["citations"] == citations
+
+        # Delete parent workspace and verify conversation detaches cleanly with citations intact
+        del_ws = await async_client.delete(f"/workspaces/{ws_id}")
+        assert del_ws.status_code == 204
+
+        conv_after_ws_del = await async_client.get(f"/conversations/{conv_id}")
+        assert conv_after_ws_del.status_code == 200
+        assert conv_after_ws_del.json()["workspace_id"] is None
+        assert conv_after_ws_del.json()["messages"][1]["citations"] == citations
+
+        msgs_after_ws_del = await async_client.get(f"/conversations/{conv_id}/messages")
+        assert msgs_after_ws_del.status_code == 200
+        assert msgs_after_ws_del.json()[1]["citations"] == citations

@@ -29,10 +29,14 @@ function getFallbackMessage(status: number): string {
   switch (status) {
     case 401:
       return 'Authentication error — check backend API key configuration.';
+    case 413:
+      return 'Uploaded file exceeds the maximum allowed size of 20 MB.';
     case 422:
       return 'Invalid request parameters.';
     case 429:
       return 'Rate limit exceeded — upstream LLM provider is busy.';
+    case 500:
+      return 'Internal server error — failed to process request.';
     case 502:
       return 'Upstream LLM provider error.';
     case 503:

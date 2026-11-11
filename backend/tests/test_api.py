@@ -100,6 +100,18 @@ class TestHealthEndpoint:
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
 
+    def test_no_duplicate_api_routes_registered(self) -> None:
+        schema = app.openapi()
+        seen: set[tuple[str, str]] = set()
+        for path, ops in schema["paths"].items():
+            for method in ops:
+                key = (method.lower(), path)
+                assert key not in seen, f"Duplicate route detected: {key}"
+                seen.add(key)
+        assert ("get", "/health") in seen
+        assert ("post", "/workspaces/{workspace_id}/documents/upload") in seen
+        assert ("post", "/workspaces/{workspace_id}/rag/stream") in seen
+
 
 # ---------------------------------------------------------------------------
 # POST /chat/completions — happy path

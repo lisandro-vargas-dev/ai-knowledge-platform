@@ -16,8 +16,9 @@ from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
 from app.schemas.document import DocumentChunkItemRead, DocumentChunksResponse
 from app.services.embedding_service import EmbeddingService
-from app.services.text_chunker import TextChunker
+from app.services.text_chunker import ChunkItem, TextChunker
 from app.services.text_extractor import (
+    CorruptedDocumentError,
     EmptyDocumentError,
     TextExtractor,
     UnsupportedFileTypeError,
@@ -39,6 +40,44 @@ class DocumentService:
         self.chunker = chunker or TextChunker()
         self.embedding_service = embedding_service or EmbeddingService()
 
+    def _extract_and_chunk(
+        self,
+        filename: str,
+        content: bytes,
+    ) -> Tuple[str, List[ChunkItem]]:
+        """Validate file type, extract readable text, and split into chunks."""
+        try:
+            file_type = self.extractor.get_file_type(filename)
+            sections = self.extractor.extract(filename, content)
+            chunks = self.chunker.chunk_sections(sections)
+        except UnsupportedFileTypeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except EmptyDocumentError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except (CorruptedDocumentError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Malformed or corrupted file '{filename}': {exc}",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Failed to process document '{filename}': {exc}",
+            ) from exc
+
+        if not chunks:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Document contains no extractable text.",
+            )
+        return file_type, chunks
+
     async def ingest_document(
         self,
         workspace_id: uuid.UUID,
@@ -54,15 +93,9 @@ class DocumentService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        try:
-            file_type = self.extractor.get_file_type(filename)
-        except UnsupportedFileTypeError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=str(exc),
-            ) from exc
+        file_type, chunks = self._extract_and_chunk(filename, content)
 
-        # Create document record in processing state
+        # Create document record only after text extraction & chunking succeed
         document = Document(
             workspace_id=workspace_id,
             filename=filename,
@@ -73,73 +106,116 @@ class DocumentService:
         await session.flush()
         await session.refresh(document)
 
+        chunk_texts = [item.content for item in chunks]
         try:
-            sections = self.extractor.extract(filename, content)
-            chunks = self.chunker.chunk_sections(sections)
+            embeddings = await self.embedding_service.generate_embeddings(chunk_texts)
+        except Exception as exc:
+            logger.error(
+                "Embedding generation failed for document '%s': %s",
+                filename,
+                exc,
+            )
+            document.status = "failed"
+            document.error_message = f"Failed to generate embeddings: {exc}"
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Document chunk embedding generation failed: {exc}",
+            ) from exc
 
-            if not chunks:
-                document.status = "failed"
-                document.error_message = "Document contains no extractable text."
-            else:
-                chunk_texts = [item.content for item in chunks]
-                try:
-                    embeddings = await self.embedding_service.generate_embeddings(
-                        chunk_texts
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Embedding generation failed for document '%s': %s",
-                        filename,
-                        exc,
-                    )
-                    document.status = "failed"
-                    document.error_message = f"Failed to generate embeddings: {exc}"
-                    await session.commit()
-                    raise HTTPException(
-                        status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail=f"Document chunk embedding generation failed: {exc}",
-                    ) from exc
+        chunk_models = [
+            DocumentChunk(
+                document_id=document.id,
+                chunk_index=item.chunk_index,
+                content=item.content,
+                char_count=item.char_count,
+                token_count=item.token_count,
+                metadata_json=item.metadata,
+                embedding=embeddings[i] if i < len(embeddings) else None,
+            )
+            for i, item in enumerate(chunks)
+        ]
+        session.add_all(chunk_models)
+        document.status = "indexed"
+        document.error_message = None
 
-                chunk_models = [
-                    DocumentChunk(
-                        document_id=document.id,
-                        chunk_index=item.chunk_index,
-                        content=item.content,
-                        char_count=item.char_count,
-                        token_count=item.token_count,
-                        metadata_json=item.metadata,
-                        embedding=embeddings[i] if i < len(embeddings) else None,
-                    )
-                    for i, item in enumerate(chunks)
-                ]
-                session.add_all(chunk_models)
-                document.status = "indexed"
-                document.error_message = None
+        await session.flush()
+        await session.refresh(document)
+        return document
 
+    async def ingest_documents(
+        self,
+        workspace_id: uuid.UUID,
+        files: List[Tuple[str, bytes]],
+        session: AsyncSession,
+    ) -> List[Tuple[Document, int, int]]:
+        """Atomically validate, extract, embed, and persist multiple uploaded documents."""
+        workspace = await session.get(Workspace, workspace_id)
+        if workspace is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Workspace '{workspace_id}' not found.",
+            )
+
+        # Phase 1: Validate, extract, and chunk every file before DB writes or LLM calls
+        prepared: List[Tuple[str, str, int, List[ChunkItem]]] = []
+        for filename, content in files:
+            file_type, chunks = self._extract_and_chunk(filename, content)
+            prepared.append((filename, file_type, len(content), chunks))
+
+        # Phase 2: Generate embeddings for all files before inserting DB rows
+        embedded_batches: List[
+            Tuple[str, str, int, List[ChunkItem], List[List[float]]]
+        ] = []
+        for filename, file_type, size_bytes, chunks in prepared:
+            chunk_texts = [item.content for item in chunks]
+            try:
+                embeddings = await self.embedding_service.generate_embeddings(chunk_texts)
+            except Exception as exc:
+                logger.error(
+                    "Embedding generation failed during multi-file upload for '%s': %s",
+                    filename,
+                    exc,
+                )
+                if session.in_transaction():
+                    await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Document chunk embedding generation failed for '{filename}': {exc}",
+                ) from exc
+            embedded_batches.append((filename, file_type, size_bytes, chunks, embeddings))
+
+        # Phase 3: Persist all documents and chunks atomically
+        results: List[Tuple[Document, int, int]] = []
+        for filename, file_type, size_bytes, chunks, embeddings in embedded_batches:
+            document = Document(
+                workspace_id=workspace_id,
+                filename=filename,
+                file_type=file_type,
+                status="indexed",
+                error_message=None,
+            )
+            session.add(document)
+            await session.flush()
+
+            chunk_models = [
+                DocumentChunk(
+                    document_id=document.id,
+                    chunk_index=item.chunk_index,
+                    content=item.content,
+                    char_count=item.char_count,
+                    token_count=item.token_count,
+                    metadata_json=item.metadata,
+                    embedding=embeddings[i] if i < len(embeddings) else None,
+                )
+                for i, item in enumerate(chunks)
+            ]
+            session.add_all(chunk_models)
             await session.flush()
             await session.refresh(document)
-            return document
+            results.append((document, len(chunk_models), size_bytes))
 
-        except HTTPException:
-            raise
-
-        except EmptyDocumentError as exc:
-            document.status = "failed"
-            document.error_message = str(exc)
-            await session.flush()
-            raise HTTPException(
-                status_code=422,
-                detail=str(exc),
-            ) from exc
-
-        except Exception as exc:
-            document.status = "failed"
-            document.error_message = f"Failed to extract document: {exc}"
-            await session.flush()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to process document: {exc}",
-            ) from exc
+        return results
 
     async def list_documents(
         self,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { DocumentUploader } from '../components/Documents/DocumentUploader';
 import { MAX_DOCUMENT_SIZE_BYTES } from '../hooks/useDocuments';
 
@@ -75,5 +76,40 @@ describe('DocumentUploader', () => {
     expect(screen.getByTestId('upload-progress-list')).toBeInTheDocument();
     expect(screen.getByText('architecture.pdf')).toBeInTheDocument();
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '40');
+  });
+
+  it('allows dismissing validation error banner and displays per-file upload error details', async () => {
+    render(
+      <DocumentUploader
+        onUpload={vi.fn()}
+        uploadProgress={{
+          overallProgress: 0,
+          items: [
+            {
+              filename: 'corrupt.pdf',
+              sizeBytes: 512,
+              status: 'error',
+              progress: 0,
+              error: 'Malformed or corrupted file "corrupt.pdf"',
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(
+      screen.getByText('Malformed or corrupted file "corrupt.pdf"'),
+    ).toBeInTheDocument();
+
+    const input = screen.getByTestId('document-file-input') as HTMLInputElement;
+    const emptyFile = new File([], 'empty.txt', { type: 'text/plain' });
+    fireEvent.change(input, { target: { files: [emptyFile] } });
+
+    expect(screen.getByTestId('upload-validation-error')).toHaveTextContent(/empty/i);
+    await userEvent.click(
+      screen.getByRole('button', { name: /dismiss upload validation error/i }),
+    );
+    expect(screen.queryByTestId('upload-validation-error')).not.toBeInTheDocument();
   });
 });

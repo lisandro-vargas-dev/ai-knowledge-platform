@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from app.services.text_extractor import (
+    CorruptedDocumentError,
     EmptyDocumentError,
     TextExtractor,
     UnsupportedFileTypeError,
@@ -77,3 +78,18 @@ class TestTextExtractor:
     def test_whitespace_only_content_raises_error(self) -> None:
         with pytest.raises(EmptyDocumentError):
             self.extractor.extract("blank.txt", b"   \r\n\t   ")
+
+    def test_corrupted_pdf_raises_corrupted_document_error(self) -> None:
+        with pytest.raises(CorruptedDocumentError, match="Failed to parse PDF document"):
+            self.extractor.extract("broken.pdf", b"%PDF-1.4\n%%corrupted-binary-stream")
+
+    def test_non_utf8_and_nul_bytes_handled_resiliently(self) -> None:
+        non_utf8 = b"Header \xff\xfe\x80\x81 resilient body\x00with nul"
+        sections = self.extractor.extract("latin_or_bad.txt", non_utf8)
+        assert len(sections) == 1
+        assert "Header" in sections[0].content
+        assert "resilient bodywith nul" in sections[0].content
+        assert "\x00" not in sections[0].content
+
+        with pytest.raises(EmptyDocumentError):
+            self.extractor.extract("only_nuls.md", b"\x00\x00\x00")

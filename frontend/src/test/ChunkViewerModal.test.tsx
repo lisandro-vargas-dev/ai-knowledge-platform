@@ -108,4 +108,24 @@ describe('ChunkViewerModal', () => {
     await userEvent.click(prevBtn);
     expect(onPageChange).toHaveBeenCalledWith(0);
   });
+
+  it('renders dismissible error banner when chunk loading fails', async () => {
+    const onClearError = vi.fn();
+    render(
+      <ChunkViewerModal
+        isOpen={true}
+        chunksData={null}
+        error="Failed to fetch chunks (HTTP 500)"
+        onClose={vi.fn()}
+        onPageChange={vi.fn()}
+        onClearError={onClearError}
+      />,
+    );
+
+    expect(screen.getByTestId('chunks-error')).toHaveTextContent(
+      'Failed to fetch chunks (HTTP 500)',
+    );
+    await userEvent.click(screen.getByRole('button', { name: /dismiss chunk error/i }));
+    expect(onClearError).toHaveBeenCalledTimes(1);
+  });
 });

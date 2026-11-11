@@ -418,3 +418,98 @@ class TestHybridSearchAPIEndpoint:
             json={"query": "test", "search_mode": "lexical"},
         )
         assert missing_ws.status_code == 404
+
+    async def test_empty_workspace_search_returns_empty_across_all_modes(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Cold Start WS"})
+        assert ws_res.status_code == 201
+        ws_id = ws_res.json()["id"]
+
+        for mode in ("hybrid", "semantic", "lexical"):
+            res = await async_client.post(
+                f"/workspaces/{ws_id}/search",
+                json={"query": "Olympus Mons", "search_mode": mode},
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["search_mode"] == mode
+            assert data["results"] == []
+            assert data["total_results"] == 0
+
+    async def test_stopwords_only_query_and_chunks_return_empty_without_errors(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws, _ = await _seed_workspace_with_chunks(
+            db_session,
+            [("stopwords_only.txt", "the and or is in on of to !@# ???")],
+        )
+
+        for query in ("the and or", "!!! ??? ---", "is it on the"):
+            for mode in ("hybrid", "semantic", "lexical"):
+                res = await async_client.post(
+                    f"/workspaces/{ws.id}/search",
+                    json={"query": query, "search_mode": mode},
+                )
+                assert res.status_code == 200
+                data = res.json()
+                assert data["results"] == []
+                assert data["total_results"] == 0
+
+    async def test_null_embeddings_handled_gracefully_across_modes(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws = Workspace(name="Null Embedding WS")
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = Document(
+            workspace_id=ws.id,
+            filename="partial_vectors.txt",
+            file_type="txt",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        chunk_null = DocumentChunk(
+            document_id=doc.id,
+            chunk_index=0,
+            content="ALPHAONLYTOKEN exists without embedding.",
+            char_count=40,
+            token_count=4,
+            embedding=None,
+        )
+        chunk_vec = DocumentChunk(
+            document_id=doc.id,
+            chunk_index=1,
+            content="BETAONLYTOKEN exists with valid embedding.",
+            char_count=42,
+            token_count=5,
+            embedding=[0.1] * 1536,
+        )
+        db_session.add_all([chunk_null, chunk_vec])
+        await db_session.commit()
+
+        sem_res = await async_client.post(
+            f"/workspaces/{ws.id}/search",
+            json={"query": "ALPHAONLYTOKEN", "search_mode": "semantic"},
+        )
+        assert sem_res.status_code == 200
+        sem_ids = {item["chunk_id"] for item in sem_res.json()["results"]}
+        assert str(chunk_null.id) not in sem_ids
+
+        lex_res = await async_client.post(
+            f"/workspaces/{ws.id}/search",
+            json={"query": "ALPHAONLYTOKEN", "search_mode": "lexical"},
+        )
+        assert lex_res.status_code == 200
+        assert [item["chunk_id"] for item in lex_res.json()["results"]] == [str(chunk_null.id)]
+
+        hyb_res = await async_client.post(
+            f"/workspaces/{ws.id}/search",
+            json={"query": "ALPHAONLYTOKEN", "search_mode": "hybrid"},
+        )
+        assert hyb_res.status_code == 200
+        hyb_ids = {item["chunk_id"] for item in hyb_res.json()["results"]}
+        assert str(chunk_null.id) in hyb_ids

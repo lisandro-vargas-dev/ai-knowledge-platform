@@ -9,6 +9,8 @@ configuration — it does not know about FastAPI or HTTP endpoints.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -168,6 +170,7 @@ class OpenAIClient:
             params["max_tokens"],
         )
 
+        stream = None
         try:
             stream = await self._client.chat.completions.create(**params)
             async for chunk in stream:
@@ -177,7 +180,19 @@ class OpenAIClient:
                 content = getattr(delta, "content", None) if delta is not None else None
                 if content:
                     yield content
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
         except Exception as exc:
             raise map_openai_exception(
                 exc, operation="streaming chat completion"
             ) from exc
+        finally:
+            if stream is not None:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_res = close_fn()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug("Ignoring error closing upstream stream", exc_info=True)

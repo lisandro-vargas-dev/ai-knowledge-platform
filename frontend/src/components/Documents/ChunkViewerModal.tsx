@@ -17,6 +17,7 @@ interface ChunkViewerModalProps {
   error?: string | null;
   onClose: () => void;
   onPageChange: (nextOffset: number) => void;
+  onClearError?: () => void;
 }
 
 export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
@@ -26,6 +27,7 @@ export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
   error = null,
   onClose,
   onPageChange,
+  onClearError,
 }) => {
   useEffect(() => {
     if (!isOpen) {
@@ -113,10 +115,22 @@ export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
             <div
               role="alert"
               data-testid="chunks-error"
-              className="flex items-start gap-2 rounded-lg border border-rose-800 bg-rose-950/50 p-3 text-xs text-rose-300"
+              className="flex items-start justify-between gap-2 rounded-lg border border-rose-800 bg-rose-950/50 p-3 text-xs text-rose-300"
             >
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {onClearError && (
+                <button
+                  type="button"
+                  onClick={onClearError}
+                  aria-label="Dismiss chunk error"
+                  className="text-rose-400 hover:text-white transition-colors cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           ) : chunks.length === 0 ? (
             <div

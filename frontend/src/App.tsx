@@ -64,6 +64,7 @@ export default function App() {
     inspectChunks,
     closeChunkViewer,
     clearError: clearDocumentsError,
+    clearChunksError,
   } = useDocuments(selectedWorkspaceId);
 
   const selectedWorkspace = workspaces.find((ws) => ws.id === selectedWorkspaceId);
@@ -182,13 +183,18 @@ export default function App() {
         chunksData={chunksData}
         isLoadingChunks={isLoadingChunks}
         chunksError={chunksError}
-        onClose={() => setIsDocumentsOpen(false)}
+        onClose={() => {
+          closeChunkViewer();
+          clearDocumentsError();
+          setIsDocumentsOpen(false);
+        }}
         onRefresh={() => void refreshDocuments()}
         onUploadFiles={uploadFiles}
         onDeleteDocument={removeDocument}
         onInspectChunks={inspectChunks}
         onCloseChunkViewer={closeChunkViewer}
         onClearError={clearDocumentsError}
+        onClearChunksError={clearChunksError}
       />
     </div>
   );

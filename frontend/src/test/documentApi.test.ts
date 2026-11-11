@@ -150,4 +150,19 @@ describe('documentApi', () => {
 
     await expect(fetchDocumentChunks('missing')).rejects.toBeInstanceOf(ApiError);
   });
+
+  it('forwards AbortSignal to fetch and propagates AbortError untouched', async () => {
+    const controller = new AbortController();
+    globalThis.fetch = vi.fn().mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+    controller.abort();
+
+    await expect(
+      fetchDocumentChunks('doc-1', 50, 0, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/documents/doc-1/chunks?limit=50&offset=0',
+      { signal: controller.signal },
+    );
+  });
 });

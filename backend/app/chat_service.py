@@ -7,6 +7,7 @@ but not HTTP concerns.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import AsyncGenerator
 
@@ -84,10 +85,21 @@ class ChatService:
     ) -> AsyncGenerator[str, None]:
         """Execute a streaming chat completion asynchronously, yielding token deltas."""
         messages = self._to_message_dicts(request)
-        async for token in self._client.create_chat_completion_stream(
+        token_stream = self._client.create_chat_completion_stream(
             messages=messages,
             model=request.model,
             temperature=request.temperature,
             max_tokens=request.max_tokens,
-        ):
-            yield token
+        )
+        try:
+            async for token in token_stream:
+                yield token
+        finally:
+            aclose = getattr(token_stream, "aclose", None)
+            if callable(aclose):
+                try:
+                    close_res = aclose()
+                    if inspect.isawaitable(close_res):
+                        await close_res
+                except Exception:
+                    logger.debug("Ignoring error closing client token stream", exc_info=True)

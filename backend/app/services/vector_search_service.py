@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -88,6 +89,9 @@ class VectorSearchService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
+        if top_k <= 0 or not query_text or not query_text.strip():
+            return []
+
         query_vector = await self.embedding_service.generate_embedding(query_text)
 
         dialect_name = session.get_bind().dialect.name
@@ -122,18 +126,25 @@ class VectorSearchService:
             result = await session.execute(stmt)
             rows = result.all()
 
-            return [
-                SearchResult(
-                    chunk_id=r.chunk_id,
-                    document_id=r.document_id,
-                    document_name=r.document_name,
-                    content=r.content,
-                    similarity_score=float(r.similarity_score),
-                    chunk_index=r.chunk_index,
-                    metadata_json=r.metadata_json,
+            results: list[SearchResult] = []
+            for r in rows:
+                if r.similarity_score is None:
+                    continue
+                score = float(r.similarity_score)
+                if not math.isfinite(score):
+                    continue
+                results.append(
+                    SearchResult(
+                        chunk_id=r.chunk_id,
+                        document_id=r.document_id,
+                        document_name=r.document_name,
+                        content=r.content,
+                        similarity_score=score,
+                        chunk_index=r.chunk_index,
+                        metadata_json=r.metadata_json,
+                    )
                 )
-                for r in rows
-            ]
+            return results
 
         # SQLite / fallback path: retrieve candidate chunks and compute cosine similarity in memory
         stmt = (
@@ -157,22 +168,29 @@ class VectorSearchService:
         result = await session.execute(stmt)
         rows = result.all()
 
-        query_vec = np.array(query_vector, dtype=float)
+        query_vec = np.asarray(query_vector, dtype=float)
+        if query_vec.ndim != 1 or query_vec.size == 0 or not np.all(np.isfinite(query_vec)):
+            return []
         q_norm = float(np.linalg.norm(query_vec))
 
         scored_items: list[tuple[float, Any]] = []
         for r in rows:
             emb = r.embedding
-            if emb is None:
+            if emb is None or not isinstance(emb, (list, tuple)) or len(emb) == 0:
                 continue
-            doc_vec = np.array(emb, dtype=float)
+            try:
+                doc_vec = np.asarray(emb, dtype=float)
+            except (TypeError, ValueError):
+                continue
+            if doc_vec.shape != query_vec.shape or not np.all(np.isfinite(doc_vec)):
+                continue
             d_norm = float(np.linalg.norm(doc_vec))
-            if q_norm > 0 and d_norm > 0:
+            if q_norm > 0.0 and d_norm > 0.0:
                 sim = float(np.dot(query_vec, doc_vec) / (q_norm * d_norm))
             else:
                 sim = 0.0
 
-            if sim >= score_threshold:
+            if math.isfinite(sim) and sim >= score_threshold:
                 scored_items.append((sim, r))
 
         scored_items.sort(key=lambda x: x[0], reverse=True)

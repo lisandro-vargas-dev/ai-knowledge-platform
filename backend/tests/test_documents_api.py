@@ -186,6 +186,108 @@ class TestDocumentUploadAndIngestion:
         ).scalar_one()
         assert db_chunk_count == 0
 
+    async def test_upload_corrupted_pdf_returns_422_without_orphan_records(
+        self, async_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Corrupt PDF WS"})
+        workspace_id = ws_res.json()["id"]
+
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("corrupt.pdf", b"%PDF-1.4\nnot-a-valid-pdf", "application/pdf")},
+        )
+        assert res.status_code == 422
+        assert "corrupted" in res.json()["detail"].lower()
+
+        db_session.expire_all()
+        doc_count = (
+            await db_session.execute(
+                select(func.count(Document.id)).where(
+                    Document.workspace_id == uuid.UUID(workspace_id)
+                )
+            )
+        ).scalar_one()
+        assert doc_count == 0
+
+    async def test_upload_non_utf8_text_file_succeeds_resiliently(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Non-UTF8 WS"})
+        workspace_id = ws_res.json()["id"]
+
+        payload = b"Knowledge base line\n\xff\xfeMalformed bytes\x00clean suffix"
+        res = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files={"file": ("non_utf8.txt", payload, "text/plain")},
+        )
+        assert res.status_code == 201
+        data = res.json()
+        assert data["status"] == "indexed"
+        assert data["chunk_count"] >= 1
+
+    async def test_multifile_upload_failure_leaves_zero_orphan_records(
+        self,
+        async_client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ws_res = await async_client.post("/workspaces", json={"name": "Batch Atomicity WS"})
+        workspace_id = ws_res.json()["id"]
+        ws_uuid = uuid.UUID(workspace_id)
+
+        # Case 1: valid file + empty file -> 422, zero records created
+        res_empty = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files=[
+                ("files", ("good.txt", b"Valid content for batch.", "text/plain")),
+                ("files", ("empty.txt", b"", "text/plain")),
+            ],
+        )
+        assert res_empty.status_code == 422
+
+        # Case 2: valid file + corrupted PDF -> 422, zero records created
+        res_corrupt = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files=[
+                ("files", ("good.txt", b"Valid content for batch.", "text/plain")),
+                ("files", ("bad.pdf", b"%PDF-1.4\nbroken", "application/pdf")),
+            ],
+        )
+        assert res_corrupt.status_code == 422
+
+        # Case 3: embedding error on second file in batch -> 502, zero partial or un-chunked records
+        call_count = 0
+        orig_generate = EmbeddingService.generate_embeddings
+
+        async def _fail_on_second(
+            self: EmbeddingService, texts: list[str], *, model: str | None = None
+        ) -> list[list[float]]:
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise LLMTimeoutError("Simulated batch embedding timeout on second file")
+            return await orig_generate(self, texts, model=model)
+
+        monkeypatch.setattr(EmbeddingService, "generate_embeddings", _fail_on_second)
+        res_embed_fail = await async_client.post(
+            f"/workspaces/{workspace_id}/documents/upload",
+            files=[
+                ("files", ("first.txt", b"First valid batch document.", "text/plain")),
+                ("files", ("second.txt", b"Second batch document failing embed.", "text/plain")),
+            ],
+        )
+        assert res_embed_fail.status_code == 502
+
+        db_session.expire_all()
+        remaining_docs = (
+            await db_session.execute(
+                select(func.count(Document.id)).where(Document.workspace_id == ws_uuid)
+            )
+        ).scalar_one()
+        remaining_chunks = (await db_session.execute(select(func.count(DocumentChunk.id)))).scalar_one()
+        assert remaining_docs == 0
+        assert remaining_chunks == 0
+
 
 class TestDocumentRetrievalAndChunks:
     """Tests for document listing, details, and chunks endpoints."""

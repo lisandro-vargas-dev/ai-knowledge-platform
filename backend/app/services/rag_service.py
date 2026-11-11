@@ -9,6 +9,7 @@ source citations, and persists conversation turns.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import uuid
@@ -433,25 +434,38 @@ class RAGService:
         user_prompt: str | None,
     ) -> None:
         """Persist assistant response, citations, and auto-title in an isolated session."""
-        async with session_factory() as isolated_session:
-            try:
-                await conversation_service.save_message(
+        isolated_session = session_factory()
+        try:
+            await conversation_service.save_message(
+                db=isolated_session,
+                conversation_id=conversation_id,
+                role="assistant",
+                content=assistant_content,
+                citations=citations_payload or None,
+            )
+            if user_prompt:
+                await conversation_service.auto_title_conversation(
                     db=isolated_session,
                     conversation_id=conversation_id,
-                    role="assistant",
-                    content=assistant_content,
-                    citations=citations_payload or None,
+                    first_prompt=user_prompt,
                 )
-                if user_prompt:
-                    await conversation_service.auto_title_conversation(
-                        db=isolated_session,
-                        conversation_id=conversation_id,
-                        first_prompt=user_prompt,
-                    )
-                await isolated_session.commit()
-            except Exception:
-                await isolated_session.rollback()
-                raise
+            await isolated_session.commit()
+        except BaseException:
+            rollback_fn = getattr(isolated_session, "rollback", None)
+            if callable(rollback_fn):
+                try:
+                    rollback_res = rollback_fn()
+                    if inspect.isawaitable(rollback_res):
+                        await rollback_res
+                except Exception:
+                    logger.exception("Rollback failed in isolated stream persistence session")
+            raise
+        finally:
+            close_fn = getattr(isolated_session, "close", None)
+            if callable(close_fn):
+                close_res = close_fn()
+                if inspect.isawaitable(close_res):
+                    await close_res
 
     async def stream_rag_events(
         self,
@@ -463,13 +477,15 @@ class RAGService:
         session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield SSE frames for pre-retrieved RAG sources and streamed LLM tokens."""
-        sources_payload = [source.model_dump(mode="json") for source in sources]
-        yield _format_sse_event("sources", {"sources": sources_payload})
-
-        chat_request = self._build_chat_request(messages, request)
-        accumulated_tokens: list[str] = []
+        token_stream: Any = None
         try:
-            async for token in self.chat_service.stream(chat_request):
+            sources_payload = [source.model_dump(mode="json") for source in sources]
+            yield _format_sse_event("sources", {"sources": sources_payload})
+
+            chat_request = self._build_chat_request(messages, request)
+            accumulated_tokens: list[str] = []
+            token_stream = self.chat_service.stream(chat_request)
+            async for token in token_stream:
                 accumulated_tokens.append(token)
                 yield _format_sse_event("token", {"token": token})
 
@@ -490,6 +506,12 @@ class RAGService:
                 conversation_id,
             )
             raise
+        except GeneratorExit:
+            logger.info(
+                "RAG SSE stream closed by consumer (conversation=%s)",
+                conversation_id,
+            )
+            raise
         except Exception as exc:
             if isinstance(exc, LLMError):
                 logger.warning("LLM error during RAG SSE stream: %s", exc)
@@ -497,6 +519,18 @@ class RAGService:
                 logger.exception("Unexpected error during RAG SSE stream")
             error_message = str(exc) or exc.__class__.__name__
             yield _format_sse_event("error", {"error": error_message})
+        finally:
+            if token_stream is not None:
+                aclose = getattr(token_stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        close_res = aclose()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception:
+                        logger.debug(
+                            "Ignoring error closing inner token stream", exc_info=True
+                        )
 
     async def answer_question_stream(
         self,
@@ -512,12 +546,25 @@ class RAGService:
             request=request,
             search_mode=search_mode,
         )
-        async for frame in self.stream_rag_events(
+        events = self.stream_rag_events(
             sources=sources,
             messages=messages,
             request=request,
             conversation_id=conversation_id,
             user_prompt=request.question,
             session_factory=session_factory,
-        ):
-            yield frame
+        )
+        try:
+            async for frame in events:
+                yield frame
+        finally:
+            aclose = getattr(events, "aclose", None)
+            if callable(aclose):
+                try:
+                    close_res = aclose()
+                    if inspect.isawaitable(close_res):
+                        await close_res
+                except Exception:
+                    logger.debug(
+                        "Ignoring error closing RAG event stream", exc_info=True
+                    )

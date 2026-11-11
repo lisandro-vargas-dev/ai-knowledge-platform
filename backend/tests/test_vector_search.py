@@ -8,7 +8,9 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
+from app.services.vector_search_service import VectorSearchService
 
 pytestmark = pytest.mark.anyio
 
@@ -241,3 +243,54 @@ class TestVectorSearchAPI:
         data = search_res.json()
         assert data["total_results"] == 0
         assert len(data["results"]) == 0
+
+    async def test_null_malformed_embeddings_and_whitespace_query_handled_safely(
+        self, db_session: AsyncSession
+    ) -> None:
+        ws = Workspace(name="Vector Edge Cases WS")
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = Document(
+            workspace_id=ws.id,
+            filename="edges.txt",
+            file_type="txt",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        db_session.add_all(
+            [
+                DocumentChunk(
+                    document_id=doc.id,
+                    chunk_index=0,
+                    content="Null embedding chunk.",
+                    char_count=21,
+                    token_count=3,
+                    embedding=None,
+                ),
+                DocumentChunk(
+                    document_id=doc.id,
+                    chunk_index=1,
+                    content="Empty list embedding chunk.",
+                    char_count=27,
+                    token_count=4,
+                    embedding=[],
+                ),
+                DocumentChunk(
+                    document_id=doc.id,
+                    chunk_index=2,
+                    content="Mismatched dimension embedding chunk.",
+                    char_count=37,
+                    token_count=4,
+                    embedding=[1.0, 0.0, 0.0],
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        service = VectorSearchService()
+        assert await service.similarity_search(db_session, ws.id, "   \n\t  ") == []
+        assert await service.similarity_search(db_session, ws.id, "embedding", top_k=0) == []
+        assert await service.similarity_search(db_session, ws.id, "embedding", top_k=5) == []

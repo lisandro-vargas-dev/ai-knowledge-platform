@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+import warnings
 from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.chat_service import ChatService
 from app.config import Settings
@@ -391,3 +392,133 @@ class TestRAGStreamingMemory:
         assert prompt_msgs[1].content == (
             "Interrupted question A\n\nInterrupted question B\n\nFollow-up question"
         )
+
+    async def test_persist_stream_completion_closes_isolated_session_on_cancelled_error(
+        self,
+        db_engine: AsyncEngine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        base_factory = async_sessionmaker(
+            bind=db_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autocommit=False,
+            autoflush=False,
+        )
+        session_events: list[str] = []
+
+        def tracked_factory() -> AsyncSession:
+            sess = base_factory()
+            orig_rollback = sess.rollback
+            orig_close = sess.close
+
+            async def _tracked_rollback() -> None:
+                session_events.append("rollback")
+                await orig_rollback()
+
+            async def _tracked_close() -> None:
+                session_events.append("close")
+                await orig_close()
+
+            sess.rollback = _tracked_rollback  # type: ignore[method-assign]
+            sess.close = _tracked_close  # type: ignore[method-assign]
+            return sess
+
+        async def _cancelled_save_message(*args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError("Simulated abrupt abort during persistence")
+
+        monkeypatch.setattr(conversation_service, "save_message", _cancelled_save_message)
+        rag_svc = RAGService()
+
+        with pytest.raises(asyncio.CancelledError):
+            await rag_svc._persist_stream_completion(
+                session_factory=tracked_factory,  # type: ignore[arg-type]
+                conversation_id=uuid.uuid4(),
+                assistant_content="Partial",
+                citations_payload=[],
+                user_prompt="Prompt",
+            )
+
+        assert session_events == ["rollback", "close"]
+
+    async def test_stream_byte_zero_abort_and_asgi_disconnect_emit_no_runtime_warnings(
+        self,
+        async_client: AsyncClient,
+        mock_streaming_chat: MagicMock,
+    ) -> None:
+        workspace_id = await self._create_workspace_with_doc(async_client)
+        inner_closed = False
+
+        async def _slow_stream(request) -> AsyncGenerator[str, None]:
+            nonlocal inner_closed
+            try:
+                yield "First token"
+                await asyncio.sleep(5)
+                yield "Second token"
+            finally:
+                inner_closed = True
+
+        mock_streaming_chat.stream = MagicMock(side_effect=_slow_stream)
+        rag_svc = app.dependency_overrides[get_rag_service]()
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            # 1. Direct generator abort at byte 0 via aclose() before consuming any frame
+            gen = rag_svc.stream_rag_events(
+                sources=[],
+                messages=[ChatMessage(role="user", content="Byte zero abort")],
+                request=RAGQueryRequest(question="Byte zero abort"),
+            )
+            await gen.aclose()
+
+            # 2. Abort right after sources frame (before tokens finish)
+            gen2 = rag_svc.stream_rag_events(
+                sources=[],
+                messages=[ChatMessage(role="user", content="After sources abort")],
+                request=RAGQueryRequest(question="After sources abort"),
+            )
+            first_frame = await anext(gen2)
+            assert "event: sources" in first_frame
+            second_frame = await anext(gen2)
+            assert "event: token" in second_frame
+            await gen2.aclose()
+            assert inner_closed is True
+
+            # 3. Simulated abrupt ASGI byte-0 http.disconnect through FastAPI app
+            payload_bytes = json.dumps({"question": "Abrupt ASGI disconnect"}).encode("utf-8")
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.1"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": f"/workspaces/{workspace_id}/rag/stream",
+                "raw_path": f"/workspaces/{workspace_id}/rag/stream".encode("ascii"),
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload_bytes)).encode("ascii")),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+            req_sent = False
+            sent_messages: list[dict[str, Any]] = []
+
+            async def _receive() -> dict[str, Any]:
+                nonlocal req_sent
+                if not req_sent:
+                    req_sent = True
+                    return {"type": "http.request", "body": payload_bytes, "more_body": False}
+                # Immediately signal client disconnect at byte 0 of response stream
+                return {"type": "http.disconnect"}
+
+            async def _send(message: dict[str, Any]) -> None:
+                sent_messages.append(message)
+
+            inner_closed = False
+            await app(scope, _receive, _send)
+
+        runtime_warnings = [w for w in recorded if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == []

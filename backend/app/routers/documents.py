@@ -163,9 +163,12 @@ async def upload_document(
             detail="At least one file must be uploaded.",
         )
 
-    responses: list[DocumentResponse] = []
+    validated_files: list[tuple[str, bytes]] = []
     for upload in uploads:
-        filename, content = await _read_validated_upload(upload)
+        validated_files.append(await _read_validated_upload(upload))
+
+    if len(validated_files) == 1:
+        filename, content = validated_files[0]
         document = await service.ingest_document(
             workspace_id=workspace_id,
             filename=filename,
@@ -173,17 +176,26 @@ async def upload_document(
             session=session,
         )
         chunk_count, _ = await service.get_document_stats(document.id, session)
-        responses.append(
-            _serialize_document(
-                document,
-                chunk_count=chunk_count,
-                file_size_bytes=len(content),
-            )
+        single_response = _serialize_document(
+            document,
+            chunk_count=chunk_count,
+            file_size_bytes=len(content),
         )
+        return [single_response] if is_batch else single_response
 
-    if is_batch:
-        return responses
-    return responses[0]
+    ingested = await service.ingest_documents(
+        workspace_id=workspace_id,
+        files=validated_files,
+        session=session,
+    )
+    return [
+        _serialize_document(
+            document,
+            chunk_count=chunk_count,
+            file_size_bytes=size_bytes,
+        )
+        for document, chunk_count, size_bytes in ingested
+    ]
 
 
 @router.get(

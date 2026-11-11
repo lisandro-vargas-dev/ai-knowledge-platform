@@ -60,7 +60,10 @@ class Conversation(Base):
         server_default=func.now(),
     )
 
-    workspace: Mapped[Optional[Workspace]] = relationship("Workspace")
+    workspace: Mapped[Optional[Workspace]] = relationship(
+        "Workspace",
+        back_populates="conversations",
+    )
     messages: Mapped[List[ChatMessage]] = relationship(
         "ChatMessage",
         back_populates="conversation",

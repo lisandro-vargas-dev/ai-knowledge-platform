@@ -34,6 +34,7 @@ interface DocumentManagerModalProps {
   ) => void | Promise<unknown>;
   onCloseChunkViewer: () => void;
   onClearError: () => void;
+  onClearChunksError?: () => void;
 }
 
 export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
@@ -56,6 +57,7 @@ export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
   onInspectChunks,
   onCloseChunkViewer,
   onClearError,
+  onClearChunksError,
 }) => {
   const isChunkViewerOpen = inspectedDocumentId !== null;
 
@@ -190,6 +192,7 @@ export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
         isLoading={isLoadingChunks}
         error={chunksError}
         onClose={onCloseChunkViewer}
+        onClearError={onClearChunksError}
         onPageChange={(nextOffset) => {
           if (inspectedDocumentId) {
             void onInspectChunks(

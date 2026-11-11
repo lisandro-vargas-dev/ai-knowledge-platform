@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileUp, Loader2, UploadCloud } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileUp, Loader2, UploadCloud, X } from 'lucide-react';
 import { validateDocumentFiles } from '../../hooks/useDocuments';
 import type { UploadProgressState } from '../../types/document';
 
@@ -147,10 +147,20 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
         <div
           role="alert"
           data-testid="upload-validation-error"
-          className="flex items-start gap-2 rounded-lg border border-rose-800/80 bg-rose-950/50 px-3 py-2 text-xs text-rose-300"
+          className="flex items-start justify-between gap-2 rounded-lg border border-rose-800/80 bg-rose-950/50 px-3 py-2 text-xs text-rose-300"
         >
-          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-          <span>{validationError}</span>
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{validationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setValidationError(null)}
+            aria-label="Dismiss upload validation error"
+            className="text-rose-400 hover:text-white transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -159,8 +169,8 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
           data-testid="upload-progress-list"
           className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3"
         >
-          {uploadProgress.items.map((item) => (
-            <div key={item.filename} className="space-y-1 text-xs">
+          {uploadProgress.items.map((item, index) => (
+            <div key={`${item.filename}-${index}`} className="space-y-1 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-200 font-medium truncate">
                   {item.filename}
@@ -179,7 +189,9 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
                     </>
                   )}
                   {item.status === 'error' && (
-                    <span className="text-rose-400">Failed</span>
+                    <span className="text-rose-400" title={item.error}>
+                      Failed
+                    </span>
                   )}
                 </span>
               </div>
@@ -202,6 +214,9 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
                   style={{ width: `${item.progress}%` }}
                 />
               </div>
+              {item.status === 'error' && item.error && (
+                <p className="text-[11px] text-rose-300 break-words">{item.error}</p>
+              )}
             </div>
           ))}
         </div>

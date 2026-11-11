@@ -56,9 +56,19 @@ export function validateDocumentFiles(files: File[]): {
 
 function toErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
+    if (err.detail && err.message && err.detail !== err.message) {
+      return `${err.message} (${err.detail})`;
+    }
     return err.detail || err.message || fallback;
   }
   return err instanceof Error ? err.message : fallback;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return err instanceof DOMException && err.name === 'AbortError';
 }
 
 export function useDocuments(workspaceId: string) {
@@ -75,84 +85,169 @@ export function useDocuments(workspaceId: string) {
   const [isLoadingChunks, setIsLoadingChunks] = useState<boolean>(false);
   const [chunksError, setChunksError] = useState<string | null>(null);
 
+  const isMountedRef = useRef<boolean>(true);
+  const workspaceIdRef = useRef<string>(workspaceId);
   const listSeqRef = useRef<number>(0);
   const chunkSeqRef = useRef<number>(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const deleteAbortRef = useRef<AbortController | null>(null);
+  const chunkAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      listAbortRef.current?.abort();
+      uploadAbortRef.current?.abort();
+      deleteAbortRef.current?.abort();
+      chunkAbortRef.current?.abort();
+    };
+  }, []);
 
   if (workspaceId !== prevWorkspaceId) {
     setPrevWorkspaceId(workspaceId);
     setDocuments([]);
     setIsLoading(Boolean(workspaceId));
+    setIsUploading(false);
+    setDeletingDocumentId(null);
     setError(null);
     setInspectedDocumentId(null);
     setChunksData(null);
+    setIsLoadingChunks(false);
     setChunksError(null);
     setUploadProgress(null);
   }
 
   const refreshDocuments = useCallback(async () => {
+    const targetWorkspaceId = workspaceId;
     const seq = ++listSeqRef.current;
-    if (!workspaceId) {
-      setDocuments([]);
-      setIsLoading(false);
-      setError(null);
+    listAbortRef.current?.abort();
+    if (!targetWorkspaceId) {
+      listAbortRef.current = null;
+      if (isMountedRef.current) {
+        setDocuments([]);
+        setIsLoading(false);
+        setError(null);
+      }
       return;
     }
 
+    const controller = new AbortController();
+    listAbortRef.current = controller;
     setIsLoading(true);
     setError(null);
     try {
-      const items = await apiFetchWorkspaceDocuments(workspaceId);
-      if (seq === listSeqRef.current) {
+      const items = await apiFetchWorkspaceDocuments(
+        targetWorkspaceId,
+        100,
+        0,
+        controller.signal,
+      );
+      if (
+        isMountedRef.current &&
+        !controller.signal.aborted &&
+        workspaceIdRef.current === targetWorkspaceId &&
+        seq === listSeqRef.current
+      ) {
         setDocuments(items);
       }
     } catch (err) {
-      if (seq === listSeqRef.current) {
+      if (isAbortError(err, controller.signal)) {
+        return;
+      }
+      if (
+        isMountedRef.current &&
+        workspaceIdRef.current === targetWorkspaceId &&
+        seq === listSeqRef.current
+      ) {
         setError(toErrorMessage(err, 'Failed to load workspace documents.'));
       }
     } finally {
-      if (seq === listSeqRef.current) {
+      if (listAbortRef.current === controller) {
+        listAbortRef.current = null;
+      }
+      if (
+        isMountedRef.current &&
+        !controller.signal.aborted &&
+        workspaceIdRef.current === targetWorkspaceId &&
+        seq === listSeqRef.current
+      ) {
         setIsLoading(false);
       }
     }
   }, [workspaceId]);
 
   useEffect(() => {
+    workspaceIdRef.current = workspaceId;
     let active = true;
     const seq = ++listSeqRef.current;
     chunkSeqRef.current += 1;
 
+    listAbortRef.current?.abort();
+    uploadAbortRef.current?.abort();
+    deleteAbortRef.current?.abort();
+    chunkAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    deleteAbortRef.current = null;
+    chunkAbortRef.current = null;
+
     if (!workspaceId) {
+      listAbortRef.current = null;
       return () => {
         active = false;
       };
     }
 
-    void apiFetchWorkspaceDocuments(workspaceId)
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+
+    void apiFetchWorkspaceDocuments(workspaceId, 100, 0, controller.signal)
       .then((items) => {
-        if (active && seq === listSeqRef.current) {
+        if (
+          active &&
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          seq === listSeqRef.current
+        ) {
           setDocuments(items);
         }
       })
       .catch((err) => {
-        if (active && seq === listSeqRef.current) {
+        if (isAbortError(err, controller.signal)) {
+          return;
+        }
+        if (active && isMountedRef.current && seq === listSeqRef.current) {
           setError(toErrorMessage(err, 'Failed to load workspace documents.'));
         }
       })
       .finally(() => {
-        if (active && seq === listSeqRef.current) {
+        if (listAbortRef.current === controller) {
+          listAbortRef.current = null;
+        }
+        if (
+          active &&
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          seq === listSeqRef.current
+        ) {
           setIsLoading(false);
         }
       });
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [workspaceId]);
 
   const uploadFiles = useCallback(
     async (files: File[]): Promise<DocumentItem[]> => {
-      if (!workspaceId) {
-        setError('Please select a workspace before uploading documents.');
+      const targetWorkspaceId = workspaceId;
+      if (!targetWorkspaceId) {
+        if (isMountedRef.current) {
+          setError('Please select a workspace before uploading documents.');
+        }
         return [];
       }
       if (files.length === 0) {
@@ -161,9 +256,15 @@ export function useDocuments(workspaceId: string) {
 
       const { valid, errors } = validateDocumentFiles(files);
       if (valid.length === 0) {
-        setError(errors.join(' '));
+        if (isMountedRef.current) {
+          setError(errors.join(' '));
+        }
         return [];
       }
+
+      uploadAbortRef.current?.abort();
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
 
       setIsUploading(true);
       setError(errors.length > 0 ? errors.join(' ') : null);
@@ -178,7 +279,18 @@ export function useDocuments(workspaceId: string) {
       });
 
       try {
-        const uploaded = await apiUploadDocuments(workspaceId, valid);
+        const uploaded = await apiUploadDocuments(
+          targetWorkspaceId,
+          valid,
+          controller.signal,
+        );
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          workspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return [];
+        }
         setUploadProgress({
           overallProgress: 100,
           items: valid.map((f) => ({
@@ -191,6 +303,13 @@ export function useDocuments(workspaceId: string) {
         await refreshDocuments();
         return uploaded;
       } catch (err) {
+        if (
+          isAbortError(err, controller.signal) ||
+          !isMountedRef.current ||
+          workspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return [];
+        }
         const message = toErrorMessage(err, 'Failed to upload documents.');
         setError(errors.length > 0 ? `${errors.join(' ')} ${message}` : message);
         setUploadProgress({
@@ -205,7 +324,16 @@ export function useDocuments(workspaceId: string) {
         });
         return [];
       } finally {
-        setIsUploading(false);
+        if (uploadAbortRef.current === controller) {
+          uploadAbortRef.current = null;
+        }
+        if (
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          workspaceIdRef.current === targetWorkspaceId
+        ) {
+          setIsUploading(false);
+        }
       }
     },
     [workspaceId, refreshDocuments],
@@ -213,29 +341,61 @@ export function useDocuments(workspaceId: string) {
 
   const removeDocument = useCallback(
     async (documentId: string): Promise<boolean> => {
-      if (!workspaceId) {
+      const targetWorkspaceId = workspaceId;
+      if (!targetWorkspaceId) {
         return false;
       }
+
+      deleteAbortRef.current?.abort();
+      const controller = new AbortController();
+      deleteAbortRef.current = controller;
+
       const snapshot = documents;
       setDeletingDocumentId(documentId);
       setError(null);
       setDocuments((prev) => prev.filter((doc) => doc.id !== documentId));
 
       try {
-        await apiDeleteDocument(workspaceId, documentId);
+        await apiDeleteDocument(targetWorkspaceId, documentId, controller.signal);
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          workspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return false;
+        }
         if (inspectedDocumentId === documentId) {
           chunkSeqRef.current += 1;
+          chunkAbortRef.current?.abort();
+          chunkAbortRef.current = null;
           setInspectedDocumentId(null);
           setChunksData(null);
           setChunksError(null);
+          setIsLoadingChunks(false);
         }
         return true;
       } catch (err) {
+        if (
+          isAbortError(err, controller.signal) ||
+          !isMountedRef.current ||
+          workspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return false;
+        }
         setDocuments(snapshot);
         setError(toErrorMessage(err, 'Failed to delete document.'));
         return false;
       } finally {
-        setDeletingDocumentId(null);
+        if (deleteAbortRef.current === controller) {
+          deleteAbortRef.current = null;
+        }
+        if (
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          workspaceIdRef.current === targetWorkspaceId
+        ) {
+          setDeletingDocumentId(null);
+        }
       }
     },
     [workspaceId, documents, inspectedDocumentId],
@@ -248,21 +408,44 @@ export function useDocuments(workspaceId: string) {
       offset = 0,
     ): Promise<void> => {
       const seq = ++chunkSeqRef.current;
+      chunkAbortRef.current?.abort();
+      const controller = new AbortController();
+      chunkAbortRef.current = controller;
+
       setInspectedDocumentId(documentId);
       setIsLoadingChunks(true);
       setChunksError(null);
 
       try {
-        const response = await apiFetchDocumentChunks(documentId, limit, offset);
-        if (seq === chunkSeqRef.current) {
+        const response = await apiFetchDocumentChunks(
+          documentId,
+          limit,
+          offset,
+          controller.signal,
+        );
+        if (
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          seq === chunkSeqRef.current
+        ) {
           setChunksData(response);
         }
       } catch (err) {
-        if (seq === chunkSeqRef.current) {
+        if (isAbortError(err, controller.signal)) {
+          return;
+        }
+        if (isMountedRef.current && seq === chunkSeqRef.current) {
           setChunksError(toErrorMessage(err, 'Failed to load document chunks.'));
         }
       } finally {
-        if (seq === chunkSeqRef.current) {
+        if (chunkAbortRef.current === controller) {
+          chunkAbortRef.current = null;
+        }
+        if (
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          seq === chunkSeqRef.current
+        ) {
           setIsLoadingChunks(false);
         }
       }
@@ -272,6 +455,11 @@ export function useDocuments(workspaceId: string) {
 
   const closeChunkViewer = useCallback(() => {
     chunkSeqRef.current += 1;
+    chunkAbortRef.current?.abort();
+    chunkAbortRef.current = null;
+    if (!isMountedRef.current) {
+      return;
+    }
     setInspectedDocumentId(null);
     setChunksData(null);
     setChunksError(null);
@@ -280,6 +468,10 @@ export function useDocuments(workspaceId: string) {
 
   const clearError = useCallback(() => {
     setError(null);
+  }, []);
+
+  const clearChunksError = useCallback(() => {
+    setChunksError(null);
   }, []);
 
   return {
@@ -299,5 +491,6 @@ export function useDocuments(workspaceId: string) {
     inspectChunks,
     closeChunkViewer,
     clearError,
+    clearChunksError,
   };
 }
