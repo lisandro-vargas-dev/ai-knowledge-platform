@@ -7,6 +7,8 @@ import type {
   RAGQueryRequest,
   RAGSourceCitation,
   StreamRAGOptions,
+  WorkspaceCreateRequest,
+  WorkspaceItem,
   WorkspaceListResponse,
 } from '../types/chat';
 
@@ -104,7 +106,9 @@ export async function apiFetch(input: string, options?: ApiFetchOptions): Promis
   const response = await fetch(input, fetchInit);
   if (response.status === 401 && !skipUnauthorizedBroadcast) {
     clearStoredToken();
-    broadcastUnauthorized();
+    broadcastUnauthorized(
+      token ? 'Your session has expired. Please sign in again.' : 'Please sign in to continue.',
+    );
   }
   return response;
 }
@@ -201,18 +205,10 @@ export async function checkHealth(): Promise<HealthResponse> {
   }
 }
 
-export async function createChatCompletion(
-  payload: ChatCompletionRequest,
-): Promise<ChatCompletionResponse> {
+async function requestApiJson<T>(url: string, options?: ApiFetchOptions): Promise<T> {
   let response: Response;
   try {
-    response = await apiFetch(`${API_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+    response = await apiFetch(url, options);
   } catch (err) {
     throw new ApiError(
       0,
@@ -232,36 +228,40 @@ export async function createChatCompletion(
     throw parseErrorResponse(response.status, data);
   }
 
-  return (await response.json()) as ChatCompletionResponse;
+  return (await response.json()) as T;
+}
+
+export async function createChatCompletion(
+  payload: ChatCompletionRequest,
+): Promise<ChatCompletionResponse> {
+  return requestApiJson<ChatCompletionResponse>(`${API_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function listWorkspaces(
   limit = 50,
   offset = 0,
 ): Promise<WorkspaceListResponse> {
-  let response: Response;
-  try {
-    response = await apiFetch(`${API_BASE_URL}/workspaces?limit=${limit}&offset=${offset}`);
-  } catch (err) {
-    throw new ApiError(
-      0,
-      'Failed to connect to backend service',
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
-  }
+  return requestApiJson<WorkspaceListResponse>(
+    `${API_BASE_URL}/workspaces?limit=${limit}&offset=${offset}`,
+  );
+}
 
-  if (!response.ok) {
-    let data: unknown;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
-    throw parseErrorResponse(response.status, data);
-  }
-
-  return (await response.json()) as WorkspaceListResponse;
+export async function createWorkspace(
+  payload: WorkspaceCreateRequest,
+): Promise<WorkspaceItem> {
+  return requestApiJson<WorkspaceItem>(`${API_BASE_URL}/workspaces`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface ParsedSSEFrame {

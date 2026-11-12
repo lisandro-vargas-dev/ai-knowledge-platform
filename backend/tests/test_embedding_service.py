@@ -201,3 +201,23 @@ class TestEmbeddingService:
         await service.close()
 
         mock_client.close.assert_awaited_once()
+
+    async def test_mock_mode_generates_deterministic_normalized_vectors(self) -> None:
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            embedding_model="text-embedding-3-small",
+            embedding_dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
+            openai_api_key="mock-key",
+        )
+        service = EmbeddingService(settings=settings)
+        assert service._mock_mode is True
+        assert service._client is None
+
+        vectors = await service.generate_embeddings(
+            ["Helios reactor temperature", "Helios reactor temperature", "Unrelated ocean coral"]
+        )
+        assert len(vectors) == 3
+        assert len(vectors[0]) == SCHEMA_EMBEDDING_DIMENSIONS
+        assert vectors[0] == vectors[1]
+        assert vectors[0] != vectors[2]
+        await service.close()

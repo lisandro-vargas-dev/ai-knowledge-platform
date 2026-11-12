@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   createChatCompletion,
+  createWorkspace as apiCreateWorkspace,
   listWorkspaces,
   streamRAGResponse,
 } from '../api/client';
@@ -174,6 +175,18 @@ export function useChat() {
       void refreshConversations(workspaceId || undefined);
     },
     [selectedWorkspaceId, stopGeneration, refreshConversations],
+  );
+
+  const createWorkspace = useCallback(
+    async (name: string, description?: string | null): Promise<WorkspaceItem> => {
+      const created = await apiCreateWorkspace({
+        name: name.trim(),
+        description: description?.trim() ? description.trim() : null,
+      });
+      setWorkspaces((prev) => [created, ...prev.filter((ws) => ws.id !== created.id)]);
+      return created;
+    },
+    [],
   );
 
   const loadConversation = useCallback(
@@ -585,6 +598,7 @@ export function useChat() {
     workspaces,
     selectedWorkspaceId,
     setSelectedWorkspaceId: selectWorkspace,
+    createWorkspace,
     refreshWorkspaces,
     conversations,
     activeConversationId,

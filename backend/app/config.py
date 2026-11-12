@@ -207,3 +207,11 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached application settings (singleton)."""
     return Settings()
+
+
+def is_mock_api_key(api_key: str | None) -> bool:
+    """Return True when the configured API key enables local deterministic mock mode."""
+    if not api_key:
+        return False
+    normalized = api_key.strip().lower()
+    return normalized == "mock" or normalized.startswith("mock-")

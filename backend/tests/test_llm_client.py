@@ -406,3 +406,60 @@ class TestOpenAIClientStreaming:
                     collected.append(token)
 
             assert collected == ["Partial "]
+
+
+class TestOpenAIClientMockMode:
+    """Verify deterministic offline mock mode when OPENAI_API_KEY=mock-key."""
+
+    async def test_mock_completion_returns_grounded_response_without_sdk_call(self) -> None:
+        settings = _make_settings(openai_api_key="mock-key")
+        client = OpenAIClient(settings)
+
+        assert client._mock_mode is True
+        assert client._client is None
+
+        result = await client.create_chat_completion(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Context Sources:\n"
+                        "--- [Source 1] Document: facts.txt (Chunk #0) ---\n"
+                        "The Helios Core reactor operates at 420 Kelvin."
+                    ),
+                },
+                {"role": "user", "content": "What temperature does Helios Core operate at?"},
+            ]
+        )
+
+        content = result.choices[0].message.content or ""
+        assert "[Source 1]" in content
+        assert "420 Kelvin" in content
+        assert result.usage is not None
+        assert result.usage.total_tokens > 0
+        await client.close()
+
+    async def test_mock_stream_yields_progressive_tokens_and_supports_multi_turn_summary(self) -> None:
+        settings = _make_settings(openai_api_key="mock-key")
+        client = OpenAIClient(settings)
+
+        tokens = [
+            tok
+            async for tok in client.create_chat_completion_stream(
+                messages=[
+                    {"role": "system", "content": "You are helpful."},
+                    {"role": "user", "content": "Tell me about Mars."},
+                    {
+                        "role": "assistant",
+                        "content": "Based on the workspace documents [Source 1], Mars has Olympus Mons. Its peak reaches 22 km.",
+                    },
+                    {"role": "user", "content": "Can you summarize what you just said in bullet points?"},
+                ]
+            )
+        ]
+
+        full_text = "".join(tokens)
+        assert len(tokens) >= 3
+        assert "- " in full_text
+        assert "Olympus Mons" in full_text
+        await client.close()

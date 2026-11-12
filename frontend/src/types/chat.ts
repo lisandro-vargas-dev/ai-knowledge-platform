@@ -124,6 +124,11 @@ export interface WorkspaceItem {
   updated_at: string;
 }
 
+export interface WorkspaceCreateRequest {
+  name: string;
+  description?: string | null;
+}
+
 export interface WorkspaceListResponse {
   items: WorkspaceItem[];
   total: number;

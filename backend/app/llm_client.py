@@ -12,17 +12,33 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
+import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
 import anyio
 import openai
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat.chat_completion import Choice
+from openai.types.completion_usage import CompletionUsage
 
-from app.config import Settings
+from app.config import Settings, is_mock_api_key
 from app.exceptions import map_openai_exception
 
 logger = logging.getLogger(__name__)
+
+_MOCK_SOURCE_PATTERN = re.compile(
+    r"---\s*(\[Source\s+\d+\])[^\n]*---\s*\n(.*?)(?=\n---\s*\[Source\s+\d+\]|\Z)",
+    re.DOTALL,
+)
+_MOCK_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "what", "which",
+        "when", "where", "who", "how", "does", "have", "has", "are", "was",
+        "were", "can", "you", "your", "about", "into", "just", "said",
+    }
+)
 
 
 class OpenAIClient:
@@ -30,6 +46,7 @@ class OpenAIClient:
 
     Responsibilities:
     - Build and hold a configured ``openai.AsyncOpenAI`` instance.
+    - Provide deterministic local mock completions when a mock API key is configured.
     - Translate SDK exceptions into application-level exceptions.
     - Log usage information when available.
     """
@@ -40,16 +57,105 @@ class OpenAIClient:
         client: openai.AsyncOpenAI | None = None,
     ) -> None:
         self._settings = settings
-        self._client = client or openai.AsyncOpenAI(
-            api_key=settings.openai_api_key or "sk-placeholder-not-a-real-key",
-            base_url=settings.openai_base_url,
-            timeout=settings.openai_timeout_seconds,
-            max_retries=settings.openai_max_retries,
+        self._mock_mode = client is None and is_mock_api_key(settings.openai_api_key)
+        self._client: openai.AsyncOpenAI | None = (
+            None
+            if self._mock_mode
+            else (
+                client
+                or openai.AsyncOpenAI(
+                    api_key=settings.openai_api_key or "sk-placeholder-not-a-real-key",
+                    base_url=settings.openai_base_url,
+                    timeout=settings.openai_timeout_seconds,
+                    max_retries=settings.openai_max_retries,
+                )
+            )
         )
 
     async def close(self) -> None:
         """Close the underlying async HTTP client."""
-        await self._client.close()
+        if self._client is not None:
+            await self._client.close()
+
+    @staticmethod
+    def _build_mock_response(messages: list[dict[str, str]]) -> str:
+        """Generate a deterministic, context-aware response for mock mode."""
+        system_text = "\n".join(
+            m.get("content", "") for m in messages if m.get("role") == "system"
+        )
+        assistant_turns = [
+            m.get("content", "").strip()
+            for m in messages
+            if m.get("role") == "assistant" and m.get("content", "").strip()
+        ]
+        user_turns = [
+            m.get("content", "").strip()
+            for m in messages
+            if m.get("role") == "user" and m.get("content", "").strip()
+        ]
+        question = user_turns[-1] if user_turns else ""
+        q_lower = question.lower()
+
+        if assistant_turns and any(
+            kw in q_lower
+            for kw in ("summarize", "summary", "bullet", "what you just said", "recap", "earlier")
+        ):
+            previous_reply = assistant_turns[-1]
+            cleaned = re.sub(
+                r"^Based on the workspace documents(?:\s+\[Source\s+\d+\])?,?\s*",
+                "",
+                previous_reply,
+            ).strip()
+            raw_parts = [
+                part.strip()
+                for part in re.split(r"(?<=[.!?])\s+|\n+", cleaned)
+                if part.strip()
+            ]
+            bullets = raw_parts[:4] if raw_parts else [previous_reply]
+            bullet_lines = "\n".join(f"- {item}" for item in bullets)
+            return f"Here is a summary of the previous response:\n{bullet_lines}"
+
+        sources = _MOCK_SOURCE_PATTERN.findall(system_text)
+        if sources:
+            query_terms = {
+                word
+                for word in re.findall(r"\w+", q_lower)
+                if len(word) >= 3 and word not in _MOCK_STOPWORDS
+            }
+            ranked_sources: list[tuple[int, str, str]] = []
+            for label, body in sources:
+                body_words = set(re.findall(r"\w+", body.lower()))
+                overlap = len(query_terms & body_words)
+                ranked_sources.append((overlap, label, body.strip()))
+            ranked_sources.sort(key=lambda item: item[0], reverse=True)
+
+            _, top_label, top_body = ranked_sources[0]
+            sentences = [
+                s.strip()
+                for s in re.split(r"(?<=[.!?])\s+", top_body)
+                if s.strip()
+            ]
+            if query_terms and len(sentences) > 1:
+                matching = [
+                    s for s in sentences if query_terms & set(re.findall(r"\w+", s.lower()))
+                ]
+                selected = matching[:2] if matching else sentences[:2]
+            else:
+                selected = sentences[:2]
+            excerpt = " ".join(selected) if selected else top_body[:280]
+            return f"Based on the workspace documents {top_label}, {excerpt}"
+
+        if "no relevant documents or information were found" in system_text.lower():
+            return (
+                "No relevant information was found in the workspace documents to "
+                "answer this question."
+            )
+
+        return (
+            f"Mock response for: {question}"
+            if question
+            else "Mock assistant response ready."
+        )
 
     def _build_completion_params(
         self,
@@ -123,13 +229,43 @@ class OpenAIClient:
 
         logger.info(
             "Sending chat completion request: model=%s, messages=%d, "
-            "temperature=%.2f, max_tokens=%d",
+            "temperature=%.2f, max_tokens=%d, mock=%s",
             params["model"],
             len(messages),
             params["temperature"],
             params["max_tokens"],
+            self._mock_mode,
         )
 
+        if self._mock_mode:
+            content = self._build_mock_response(messages)
+            prompt_tokens = max(
+                1, sum((len(m.get("content", "")) + 3) // 4 for m in messages)
+            )
+            completion_tokens = max(1, (len(content) + 3) // 4)
+            return ChatCompletion(
+                id=f"chatcmpl-mock-{int(time.time() * 1000)}",
+                created=int(time.time()),
+                model=params["model"],
+                object="chat.completion",
+                choices=[
+                    Choice(
+                        index=0,
+                        finish_reason="stop",
+                        message=ChatCompletionMessage(
+                            role="assistant",
+                            content=content,
+                        ),
+                    )
+                ],
+                usage=CompletionUsage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                ),
+            )
+
+        assert self._client is not None
         try:
             response = await self._client.chat.completions.create(**params)
         except Exception as exc:
@@ -164,13 +300,23 @@ class OpenAIClient:
 
         logger.info(
             "Sending streaming chat completion request: model=%s, messages=%d, "
-            "temperature=%.2f, max_tokens=%d",
+            "temperature=%.2f, max_tokens=%d, mock=%s",
             params["model"],
             len(messages),
             params["temperature"],
             params["max_tokens"],
+            self._mock_mode,
         )
 
+        if self._mock_mode:
+            content = self._build_mock_response(messages)
+            tokens = re.findall(r"\S+\s*", content) or [content]
+            for token in tokens:
+                await asyncio.sleep(0.015)
+                yield token
+            return
+
+        assert self._client is not None
         stream = None
         try:
             stream = await self._client.chat.completions.create(**params)

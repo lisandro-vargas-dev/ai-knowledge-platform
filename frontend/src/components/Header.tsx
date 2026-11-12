@@ -7,6 +7,7 @@ import {
   LogIn,
   LogOut,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -35,6 +36,7 @@ interface HeaderProps {
   workspaces?: WorkspaceItem[];
   selectedWorkspaceId?: string;
   onSelectWorkspace?: (workspaceId: string) => void;
+  onOpenCreateWorkspace?: () => void;
   searchMode?: SearchMode;
   onSelectSearchMode?: (mode: SearchMode) => void;
   documentCount?: number;
@@ -59,6 +61,7 @@ export const Header: React.FC<HeaderProps> = ({
   workspaces = [],
   selectedWorkspaceId = '',
   onSelectWorkspace,
+  onOpenCreateWorkspace,
   searchMode = 'hybrid',
   onSelectSearchMode,
   documentCount = 0,
@@ -169,6 +172,19 @@ export const Header: React.FC<HeaderProps> = ({
                   </option>
                 ))}
               </select>
+              {onOpenCreateWorkspace && (
+                <button
+                  type="button"
+                  onClick={onOpenCreateWorkspace}
+                  disabled={isStreaming}
+                  data-testid="create-workspace-button"
+                  aria-label="Create workspace"
+                  title="Create new workspace"
+                  className="ml-0.5 inline-flex items-center justify-center p-0.5 rounded bg-slate-700/80 hover:bg-indigo-600 text-slate-300 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 

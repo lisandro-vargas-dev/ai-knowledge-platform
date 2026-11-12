@@ -69,7 +69,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       </div>
 
       <div className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-        Conversations
+        Recent Conversations
       </div>
 
       <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1">

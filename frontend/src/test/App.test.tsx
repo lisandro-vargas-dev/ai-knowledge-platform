@@ -42,6 +42,7 @@ vi.mock('../api/client', async (importOriginal) => {
     ...actual,
     checkHealth: vi.fn(),
     createChatCompletion: vi.fn(),
+    createWorkspace: vi.fn(),
     listWorkspaces: vi.fn(),
     streamRAGResponse: vi.fn(),
   };
@@ -1040,5 +1041,39 @@ describe('AI Knowledge Platform Frontend — Milestone 13 Auth Flow & Tenant Res
     expect(screen.getByTestId('signin-button')).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'RAG: Private Tenant WS' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Private Thread/i })).not.toBeInTheDocument();
+  });
+
+  it('creates a new workspace from the header button and selects it', async () => {
+    vi.mocked(authApi.getCurrentUser).mockResolvedValueOnce(MOCK_AUTH_USER);
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'jwt-ws-create');
+    vi.mocked(apiClient.createWorkspace).mockResolvedValueOnce({
+      id: 'ws-created-1',
+      name: 'Browser Validation Suite',
+      description: 'Created from header modal',
+      created_at: '2026-11-11T01:00:00Z',
+      updated_at: '2026-11-11T01:00:00Z',
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('header-user-email')).toHaveTextContent('testuser@example.com');
+    });
+
+    await userEvent.click(screen.getByTestId('create-workspace-button'));
+    expect(screen.getByTestId('create-workspace-modal')).toBeInTheDocument();
+
+    await userEvent.type(screen.getByTestId('workspace-name-input'), 'Browser Validation Suite');
+    await userEvent.click(screen.getByTestId('create-workspace-submit'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('create-workspace-modal')).not.toBeInTheDocument();
+    });
+    expect(apiClient.createWorkspace).toHaveBeenCalledWith({
+      name: 'Browser Validation Suite',
+      description: null,
+    });
+    const selector = screen.getByLabelText(/workspace selector/i) as HTMLSelectElement;
+    expect(selector.value).toBe('ws-created-1');
   });
 });

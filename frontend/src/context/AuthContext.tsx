@@ -54,12 +54,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
-    const handleUnauthorized = () => {
+    const handleUnauthorized = (event: Event) => {
+      const detailMessage = (event as CustomEvent<{ message?: string }> | undefined)?.detail
+        ?.message;
       clearStoredToken();
       setToken(null);
       setUser(null);
       setIsLoading(false);
-      setSessionExpiredMessage('Your session has expired. Please sign in again.');
+      setSessionExpiredMessage(
+        detailMessage && detailMessage.trim()
+          ? detailMessage
+          : 'Your session has expired. Please sign in again.',
+      );
     };
 
     window.addEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);

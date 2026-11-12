@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import AsyncGenerator
 
 import anyio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -32,6 +33,12 @@ def get_engine() -> AsyncEngine:
             echo=settings.debug,
             future=True,
         )
+        if settings.database_url.startswith("sqlite"):
+            @event.listens_for(_engine.sync_engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection: object, _record: object) -> None:
+                cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
     return _engine
 
 

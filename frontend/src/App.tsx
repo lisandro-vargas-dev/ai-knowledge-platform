@@ -9,6 +9,7 @@ import { ChatInput } from './components/ChatInput';
 import { ConversationList } from './components/Sidebar/ConversationList';
 import { DocumentManagerModal } from './components/Documents/DocumentManagerModal';
 import { ChunkViewerModal } from './components/Documents/ChunkViewerModal';
+import { CreateWorkspaceModal } from './components/Workspaces/CreateWorkspaceModal';
 import { useAuth } from './context/useAuth';
 import { useChat } from './hooks/useChat';
 import { DEFAULT_CHUNK_PAGE_SIZE, useDocuments } from './hooks/useDocuments';
@@ -32,6 +33,7 @@ export default function App() {
     workspaces,
     selectedWorkspaceId,
     setSelectedWorkspaceId,
+    createWorkspace,
     refreshWorkspaces,
     conversations,
     activeConversationId,
@@ -56,6 +58,7 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isDocumentsOpen, setIsDocumentsOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isCreateWorkspaceOpen, setIsCreateWorkspaceOpen] = useState(false);
 
   const selectedWorkspaceIdRef = useRef(selectedWorkspaceId);
   const wasAuthenticatedRef = useRef(isAuthenticated);
@@ -126,6 +129,7 @@ export default function App() {
     if (wasAuthenticatedRef.current && !isAuthenticated) {
       resetSessionData();
       setIsDocumentsOpen(false);
+      setIsCreateWorkspaceOpen(false);
     }
     wasAuthenticatedRef.current = isAuthenticated;
   }, [isAuthenticated, resetSessionData]);
@@ -144,6 +148,13 @@ export default function App() {
         workspaces={workspaces}
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={setSelectedWorkspaceId}
+        onOpenCreateWorkspace={() => {
+          if (!isAuthenticated) {
+            setIsAuthModalOpen(true);
+            return;
+          }
+          setIsCreateWorkspaceOpen(true);
+        }}
         searchMode={searchMode}
         onSelectSearchMode={setSearchMode}
         documentCount={documents.length}
@@ -251,6 +262,15 @@ export default function App() {
         onClose={() => {
           setIsAuthModalOpen(false);
           clearSessionExpiredMessage();
+        }}
+      />
+
+      <CreateWorkspaceModal
+        isOpen={isCreateWorkspaceOpen}
+        onClose={() => setIsCreateWorkspaceOpen(false)}
+        onCreateWorkspace={async (name, description) => {
+          const created = await createWorkspace(name, description);
+          setSelectedWorkspaceId(created.id);
         }}
       />
     </div>
