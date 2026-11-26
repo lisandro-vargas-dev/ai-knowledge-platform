@@ -25,10 +25,6 @@ class ChatMessageRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class ChatMessageDetail(ChatMessageRead):
-    """Detailed serialized chat message including citations and telemetry metrics."""
-
-
 class ConversationCreate(BaseModel):
     """Payload to create a new conversation."""
 

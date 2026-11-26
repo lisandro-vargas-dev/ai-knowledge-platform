@@ -11,8 +11,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat_service import ChatService
+from app.config import get_settings
 from app.core.security import hash_password
 from app.main import app
+from app.models.conversation import Conversation
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.routers.rag import get_rag_service
@@ -273,7 +275,10 @@ class TestMultiTenantIsolation:
             ).status_code == 403
 
     async def test_admin_and_legacy_unowned_workspace_access(
-        self, raw_async_client: AsyncClient, db_session: AsyncSession
+        self,
+        raw_async_client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         headers_user = await _register_and_login(raw_async_client, "member@example.com")
 
@@ -286,19 +291,55 @@ class TestMultiTenantIsolation:
             )
         ).json()
 
-        # Legacy unowned workspace (owner_id=None) remains accessible to authenticated users
+        # Legacy unowned workspace & conversation (owner_id=None) are blocked by default
         legacy_ws = Workspace(name="Legacy Seeded WS", owner_id=None)
-        db_session.add(legacy_ws)
+        legacy_conv = Conversation(title="Legacy Seeded Conv", owner_id=None)
+        db_session.add_all([legacy_ws, legacy_conv])
         await db_session.commit()
         await db_session.refresh(legacy_ws)
+        await db_session.refresh(legacy_conv)
+        legacy_ws_id = legacy_ws.id
+        legacy_conv_id = legacy_conv.id
 
+        assert (
+            await raw_async_client.get(
+                f"/workspaces/{legacy_ws_id}", headers=headers_user
+            )
+        ).status_code == 403
+        assert (
+            await raw_async_client.get(
+                f"/conversations/{legacy_conv_id}", headers=headers_user
+            )
+        ).status_code == 403
+
+        member_list = await raw_async_client.get("/workspaces", headers=headers_user)
+        assert member_list.status_code == 200
+        assert [w["id"] for w in member_list.json()["items"]] == [owned_ws["id"]]
+
+        # Opting into ALLOW_LEGACY_UNOWNED_ACCESS=true grants read-only access to non-admins
+        monkeypatch.setenv("ALLOW_LEGACY_UNOWNED_ACCESS", "true")
+        get_settings.cache_clear()
         legacy_get = await raw_async_client.get(
-            f"/workspaces/{legacy_ws.id}", headers=headers_user
+            f"/workspaces/{legacy_ws_id}", headers=headers_user
         )
         assert legacy_get.status_code == 200
         assert legacy_get.json()["name"] == "Legacy Seeded WS"
+        assert (
+            await raw_async_client.patch(
+                f"/workspaces/{legacy_ws_id}",
+                json={"name": "Hijack Legacy"},
+                headers=headers_user,
+            )
+        ).status_code == 403
+        assert (
+            await raw_async_client.delete(
+                f"/workspaces/{legacy_ws_id}", headers=headers_user
+            )
+        ).status_code == 403
+        monkeypatch.setenv("ALLOW_LEGACY_UNOWNED_ACCESS", "false")
+        get_settings.cache_clear()
 
-        # Admin user can list and retrieve workspaces across tenants
+        # Admin user can list and retrieve workspaces across tenants regardless of legacy flag
         admin = User(
             email="admin@example.com",
             hashed_password=hash_password("AdminPass123!"),
@@ -314,7 +355,7 @@ class TestMultiTenantIsolation:
         assert admin_list.status_code == 200
         ids = {item["id"] for item in admin_list.json()["items"]}
         assert owned_ws["id"] in ids
-        assert str(legacy_ws.id) in ids
+        assert str(legacy_ws_id) in ids
 
         admin_get = await raw_async_client.get(
             f"/workspaces/{owned_ws['id']}", headers=admin_headers

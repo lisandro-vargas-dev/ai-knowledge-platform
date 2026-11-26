@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, Text, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 from pgvector.sqlalchemy import Vector
@@ -59,6 +59,9 @@ class DocumentChunk(Base):
     """DocumentChunk domain model representing an extracted text chunk."""
 
     __tablename__ = "document_chunks"
+    __table_args__ = (
+        Index("ix_document_chunks_document_chunk_index", "document_id", "chunk_index"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

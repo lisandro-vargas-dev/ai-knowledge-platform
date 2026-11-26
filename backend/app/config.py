@@ -11,12 +11,22 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 SCHEMA_EMBEDDING_DIMENSIONS = 1536
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _BACKEND_DIR.parent
+_INSECURE_JWT_SECRETS = frozenset(
+    {
+        "dev-insecure-secret-key-change-in-prod-0987654321",
+        "prod-insecure-secret-replace-in-env-file",
+        "changeme",
+        "change-me",
+        "secret",
+        "insecure",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -100,6 +110,12 @@ class Settings(BaseSettings):
         default=True,
         description="Send explicit dimensions parameter to the embeddings endpoint.",
     )
+    embedding_batch_size: int = Field(
+        default=32,
+        ge=1,
+        le=512,
+        description="Maximum number of chunk texts sent per embeddings API call.",
+    )
 
     # --- Conversation Memory ---
     chat_memory_window_size: int = Field(
@@ -114,16 +130,6 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("chat_memory_max_tokens", "CHAT_MEMORY_MAX_TOKENS"),
         description="Maximum estimated token budget allocated to historical conversation messages in multi-turn RAG prompts.",
     )
-
-    @property
-    def CHAT_MEMORY_WINDOW_SIZE(self) -> int:
-        """Uppercase alias for chat_memory_window_size."""
-        return self.chat_memory_window_size
-
-    @property
-    def CHAT_MEMORY_MAX_TOKENS(self) -> int:
-        """Uppercase alias for chat_memory_max_tokens."""
-        return self.chat_memory_max_tokens
 
     # --- Hybrid Search & Reciprocal Rank Fusion ---
     hybrid_search_enabled: bool = Field(
@@ -150,7 +156,7 @@ class Settings(BaseSettings):
         description="Weight for lexical BM25 search rankings in RRF.",
     )
 
-    # --- Security / JWT ---
+    # --- Security / JWT & Multi-Tenancy ---
     jwt_secret_key: str = Field(
         default="dev-insecure-secret-key-change-in-prod-0987654321",
         min_length=16,
@@ -165,36 +171,13 @@ class Settings(BaseSettings):
         ge=1,
         description="Lifetime in minutes for issued JWT access tokens (default 24h).",
     )
-
-    @property
-    def HYBRID_SEARCH_ENABLED(self) -> bool:
-        """Uppercase alias for hybrid_search_enabled."""
-        return self.hybrid_search_enabled
-
-    @property
-    def HYBRID_SEARCH_DEFAULT_MODE(self) -> str:
-        """Uppercase alias for hybrid_search_default_mode."""
-        return self.hybrid_search_default_mode
-
-    @property
-    def RRF_K(self) -> int:
-        """Uppercase alias for rrf_k."""
-        return self.rrf_k
-
-    @property
-    def DENSE_WEIGHT(self) -> float:
-        """Uppercase alias for dense_weight."""
-        return self.dense_weight
-
-    @property
-    def LEXICAL_WEIGHT(self) -> float:
-        """Uppercase alias for lexical_weight."""
-        return self.lexical_weight
-
-    @property
-    def EMBEDDING_SEND_DIMENSIONS(self) -> bool:
-        """Uppercase alias for embedding_send_dimensions."""
-        return self.embedding_send_dimensions
+    allow_legacy_unowned_access: bool = Field(
+        default=False,
+        description=(
+            "Allow non-admin users to read legacy resources with owner_id IS NULL. "
+            "Disabled by default for strict tenant isolation."
+        ),
+    )
 
     @field_validator("embedding_dimensions")
     @classmethod
@@ -207,6 +190,25 @@ class Settings(BaseSettings):
                 "Alembic schema migration."
             )
         return value
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Reject empty, short, or known insecure JWT secrets when ENVIRONMENT=production."""
+        if self.environment.strip().lower() == "production":
+            secret = self.jwt_secret_key.strip()
+            lowered = secret.lower()
+            if (
+                len(secret) < 32
+                or lowered in _INSECURE_JWT_SECRETS
+                or "insecure" in lowered
+                or "change-in-prod" in lowered
+                or "replace-in-env" in lowered
+            ):
+                raise ValueError(
+                    "JWT_SECRET_KEY must be set to a strong non-default secret of at least "
+                    "32 characters when ENVIRONMENT=production."
+                )
+        return self
 
     model_config = {
         "env_file": (

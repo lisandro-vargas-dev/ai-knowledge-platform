@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db.session import get_db_session
 from app.dependencies import get_authorized_workspace, get_current_active_user
 from app.models.user import User
@@ -68,10 +69,13 @@ async def list_workspaces(
     query = select(Workspace)
 
     if current_user.role != "admin":
-        ownership_filter = or_(
-            Workspace.owner_id == current_user.id,
-            Workspace.owner_id.is_(None),
-        )
+        if get_settings().allow_legacy_unowned_access:
+            ownership_filter = or_(
+                Workspace.owner_id == current_user.id,
+                Workspace.owner_id.is_(None),
+            )
+        else:
+            ownership_filter = Workspace.owner_id == current_user.id
         count_query = count_query.where(ownership_filter)
         query = query.where(ownership_filter)
 
@@ -120,7 +124,9 @@ async def update_workspace(
     current_user: User = Depends(get_current_active_user),
 ) -> Workspace:
     """Update name or description of an existing workspace."""
-    workspace = await get_authorized_workspace(workspace_id, session, current_user)
+    workspace = await get_authorized_workspace(
+        workspace_id, session, current_user, require_write=True
+    )
     if payload.name is not None:
         workspace.name = payload.name
     if payload.description is not None:
@@ -141,6 +147,8 @@ async def delete_workspace(
     current_user: User = Depends(get_current_active_user),
 ) -> None:
     """Delete a workspace and cascade-delete all associated documents."""
-    workspace = await get_authorized_workspace(workspace_id, session, current_user)
+    workspace = await get_authorized_workspace(
+        workspace_id, session, current_user, require_write=True
+    )
     await session.delete(workspace)
     await session.flush()

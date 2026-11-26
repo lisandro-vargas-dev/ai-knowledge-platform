@@ -1,8 +1,8 @@
 """Automatic document metadata extraction service for Chunk #0 (Ficha del Documento).
 
-Extracts structured metadata (title, authors, organizations, type, date, summary)
-from document content using the configured LLM client, with a deterministic
-fallback when the LLM is unavailable.
+Extracts structured metadata (title, authors, organizations, type, date, summary,
+and structural table of contents) from document content using the configured LLM
+client, with a deterministic fallback when the LLM is unavailable.
 """
 
 from __future__ import annotations
@@ -12,10 +12,9 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from app.config import Settings, get_settings, is_mock_api_key
-from app.services.text_chunker import detect_section_heading
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,45 @@ Responde SOLO con el objeto JSON, sin explicaciones adicionales."""
 
 # Limit for text sample sent to LLM
 MAX_SAMPLE_CHARS = 3500
+MAX_TOC_ENTRIES = 25
+
+_PLACEHOLDER_METADATA = frozenset(
+    {
+        "untitled",
+        "unknown",
+        "admin",
+        "administrator",
+        "user",
+        "author",
+        "microsoft word",
+        "libreoffice",
+        "openoffice",
+        "writer",
+        "latex",
+        "pdf",
+        "none",
+        "n/a",
+        "null",
+        "document",
+        "sin titulo",
+        "sin título",
+    }
+)
+
+_EXPLICIT_AUTHOR_RE = re.compile(
+    r"^(?:autor(?:es)?|author(?:s)?|written\s+by|escrito\s+por)\b\s*[:\-–—]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_BYLINE_PREFIX_RE = re.compile(
+    r"^(?:por|by)\b\s+([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+(?:\s+[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+){1,4})(?:\s*[•·\-–—,(].*)?$",
+    re.IGNORECASE,
+)
+_NAME_ROLE_BULLET_RE = re.compile(
+    r"^([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+(?:\s+[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+){1,4})\s*[•·\-–—]\s*(.+)$"
+)
+_NAME_ROLE_PAREN_RE = re.compile(
+    r"^([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+(?:\s+[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+){1,4})\s*\((.+?)\)$"
+)
 
 
 @dataclass
@@ -48,8 +86,9 @@ class DocumentMetadata:
     document_type: str = ""
     date_or_location: str = ""
     summary: str = ""
+    table_of_contents: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "title": self.title,
             "authors": self.authors,
@@ -57,14 +96,29 @@ class DocumentMetadata:
             "document_type": self.document_type,
             "date_or_location": self.date_or_location,
             "summary": self.summary,
+            "table_of_contents": list(self.table_of_contents),
         }
+
+
+def _clean_native_value(value: Any) -> str:
+    """Clean PDF native metadata field and discard generic placeholder strings."""
+    if value is None:
+        return ""
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered in _PLACEHOLDER_METADATA or lowered.startswith("microsoft word"):
+        return ""
+    if sum(1 for ch in cleaned if ch.isalpha()) < 2:
+        return ""
+    return cleaned
 
 
 def _clean_first_lines(text: str, max_chars: int = MAX_SAMPLE_CHARS) -> str:
     """Extract and clean the first ~max_chars characters from document text."""
     if not text:
         return ""
-    # Take the first max_chars characters, don't break mid-word
     sample = text[:max_chars]
     last_space = sample.rfind(" ", max(0, max_chars - 100))
     if last_space > 0 and len(sample) >= max_chars:
@@ -77,13 +131,10 @@ def _extract_title_from_text(text: str) -> str:
     lines = [line.strip() for line in text.split("\n") if line.strip()]
     if not lines:
         return ""
-    # Take the first 1-2 short lines as likely title candidates
     candidates = []
     for line in lines[:3]:
-        # Skip very long lines (probably body text)
         if len(line) > 120:
             break
-        # Skip lines that look like metadata/page numbers
         if re.match(r"^\d+$", line) or re.match(r"^(page|página)\s+\d+", line, re.IGNORECASE):
             continue
         candidates.append(line)
@@ -93,25 +144,74 @@ def _extract_title_from_text(text: str) -> str:
 
 
 def _extract_authors_from_text(text: str) -> str:
-    """Heuristically look for author-like patterns in text."""
-    lines = text.split("\n")[:15]
-    author_patterns = [
-        r"(?:autor(?:es)?|author(?:s)?|por|by|written by|escrito por)[:\s]+(.+)",
-        r"^([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){1,4})\s*[•·\-–—]\s*(.+)$",
-        r"^([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){1,4})\s*\((.+?)\)$",
-    ]
+    """Heuristically extract author lines using anchored, word-bounded patterns."""
+    lines = text.split("\n")[:40]
     for line in lines:
         stripped = line.strip()
-        for pattern in author_patterns:
-            match = re.search(pattern, stripped, re.IGNORECASE)
+        if not stripped or len(stripped) > 140:
+            continue
+        for pattern in (
+            _EXPLICIT_AUTHOR_RE,
+            _BYLINE_PREFIX_RE,
+            _NAME_ROLE_BULLET_RE,
+            _NAME_ROLE_PAREN_RE,
+        ):
+            match = pattern.match(stripped)
             if match:
-                return match.group(0).strip()
+                return stripped
     return ""
 
 
+def _build_table_of_contents(
+    native_metadata: dict[str, Any],
+    structural_headings: Sequence[str] | None = None,
+    max_entries: int = MAX_TOC_ENTRIES,
+) -> list[str]:
+    """Assemble a clean, deduplicated Table of Contents from PDF outline and headings."""
+    entries: list[str] = []
+    seen: set[str] = set()
+
+    raw_outline = native_metadata.get("outline") or []
+    if isinstance(raw_outline, list):
+        for item in raw_outline:
+            if len(entries) >= max_entries:
+                break
+            if isinstance(item, dict):
+                title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+                page = item.get("page")
+                if not title:
+                    continue
+                label = f"{title} (p. {page})" if isinstance(page, int) and page > 0 else title
+            else:
+                title = re.sub(r"\s+", " ", str(item)).strip()
+                if not title:
+                    continue
+                label = title
+            key = title.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append(label[:160])
+
+    if structural_headings:
+        for heading in structural_headings:
+            if len(entries) >= max_entries:
+                break
+            clean_heading = re.sub(r"\s+", " ", str(heading)).strip()
+            if not clean_heading:
+                continue
+            key = clean_heading.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append(clean_heading[:160])
+
+    return entries
+
+
 def build_ficha_text(filename: str, metadata: DocumentMetadata) -> str:
-    """Build the natural-language Chunk #0 ficha text from extracted metadata."""
-    parts = [f"Ficha del documento ({filename}):"]
+    """Build bilingual-indexed natural-language Chunk #0 text from extracted metadata."""
+    parts = [
+        f"Document Sheet (Title / Author / Table of Contents) | Ficha del documento ({filename}):"
+    ]
     if metadata.document_type:
         parts.append(f"Tipo de documento: {metadata.document_type}.")
     if metadata.title:
@@ -122,26 +222,29 @@ def build_ficha_text(filename: str, metadata: DocumentMetadata) -> str:
         parts.append(f"Menciones e instituciones clave: {metadata.organizations_and_mentions}.")
     if metadata.date_or_location:
         parts.append(f"Fecha / Contexto: {metadata.date_or_location}.")
+    if metadata.table_of_contents:
+        toc_joined = " | ".join(metadata.table_of_contents)
+        parts.append(f"Índice / Table of Contents: {toc_joined}.")
     if metadata.summary:
         parts.append(f"Resumen: {metadata.summary}")
     return "\n".join(parts)
 
 
-def _parse_llm_json_response(response_text: str) -> dict[str, str]:
+def _parse_llm_json_response(response_text: str) -> dict[str, Any]:
     """Parse JSON from LLM response, handling markdown code blocks."""
     text = response_text.strip()
-    # Remove markdown code block wrappers if present
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*\n?", "", text)
         text = re.sub(r"\n?```\s*$", "", text)
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
-        # Try to find JSON object in the response
         match = re.search(r"\{[^{}]*\}", text, re.DOTALL)
         if match:
             try:
-                return json.loads(match.group())
+                parsed = json.loads(match.group())
+                return parsed if isinstance(parsed, dict) else {}
             except json.JSONDecodeError:
                 pass
     return {}
@@ -157,49 +260,59 @@ class MetadataExtractorService:
     ) -> None:
         self._settings = settings or get_settings()
         self._llm_client = llm_client
+        self._owns_llm_client = False
 
     def _get_llm_client(self) -> Any:
-        """Lazily initialize the LLM client."""
+        """Lazily initialize the LLM client when not injected externally."""
         if self._llm_client is not None:
             return self._llm_client
-        # In unit tests without an explicit mock LLM client, use deterministic fallback
         if "PYTEST_CURRENT_TEST" in os.environ:
             return None
         try:
             from app.llm_client import OpenAIClient
+
             api_key = self._settings.openai_api_key
             if not api_key or is_mock_api_key(api_key):
                 return None
             self._llm_client = OpenAIClient(self._settings)
+            self._owns_llm_client = True
             return self._llm_client
         except Exception:
             logger.debug("Could not initialize LLM client for metadata extraction", exc_info=True)
             return None
+
+    async def close(self) -> None:
+        """Close any lazily created OpenAI client owned by this service."""
+        if self._owns_llm_client and self._llm_client is not None:
+            close_fn = getattr(self._llm_client, "close", None)
+            if callable(close_fn):
+                await close_fn()
+            self._llm_client = None
+            self._owns_llm_client = False
 
     def extract_fallback(
         self,
         filename: str,
         full_text: str,
         native_metadata: dict[str, Any] | None = None,
+        structural_headings: Sequence[str] | None = None,
     ) -> DocumentMetadata:
-        """Deterministic fallback extraction without LLM.
-
-        Uses native file metadata and heuristic text analysis.
-        """
+        """Deterministic fallback extraction without LLM."""
         native = native_metadata or {}
         text_sample = _clean_first_lines(full_text, MAX_SAMPLE_CHARS)
 
-        title = native.get("title", "") or _extract_title_from_text(text_sample)
-        authors = native.get("author", "") or _extract_authors_from_text(text_sample)
+        native_title = _clean_native_value(native.get("title"))
+        native_author = _clean_native_value(native.get("author"))
+        title = native_title or _extract_title_from_text(text_sample)
+        authors = native_author or _extract_authors_from_text(text_sample)
 
-        # Infer document type from extension
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         type_map = {"pdf": "documento PDF", "txt": "documento de texto", "md": "documento Markdown"}
         doc_type = type_map.get(ext, "documento")
 
-        # Build a simple summary from first lines
-        first_lines = [l.strip() for l in text_sample.split("\n") if l.strip()][:5]
+        first_lines = [line.strip() for line in text_sample.split("\n") if line.strip()][:5]
         summary = " ".join(first_lines)[:300] if first_lines else ""
+        toc = _build_table_of_contents(native, structural_headings)
 
         return DocumentMetadata(
             title=title,
@@ -208,6 +321,7 @@ class MetadataExtractorService:
             document_type=doc_type,
             date_or_location="",
             summary=summary,
+            table_of_contents=toc,
         )
 
     async def extract(
@@ -215,6 +329,7 @@ class MetadataExtractorService:
         filename: str,
         full_text: str,
         native_metadata: dict[str, Any] | None = None,
+        structural_headings: Sequence[str] | None = None,
     ) -> DocumentMetadata:
         """Extract metadata using LLM, falling back to deterministic extraction.
 
@@ -222,18 +337,33 @@ class MetadataExtractorService:
         """
         text_sample = _clean_first_lines(full_text, MAX_SAMPLE_CHARS)
         native = native_metadata or {}
+        toc = _build_table_of_contents(native, structural_headings)
 
-        # Try LLM extraction
         client = self._get_llm_client()
         if client is not None:
             try:
-                native_str = json.dumps(native, ensure_ascii=False, default=str) if native else "{}"
+                sanitized_native = {
+                    k: v
+                    for k, v in (
+                        ("title", _clean_native_value(native.get("title"))),
+                        ("author", _clean_native_value(native.get("author"))),
+                    )
+                    if v
+                }
+                native_str = (
+                    json.dumps(sanitized_native, ensure_ascii=False, default=str)
+                    if sanitized_native
+                    else "{}"
+                )
                 prompt = _EXTRACTION_PROMPT.format(
                     native_metadata=native_str,
                     text_sample=text_sample,
                 )
                 messages = [
-                    {"role": "system", "content": "Eres un asistente experto en análisis documental. Extrae metadatos estructurados de documentos."},
+                    {
+                        "role": "system",
+                        "content": "Eres un asistente experto en análisis documental. Extrae metadatos estructurados de documentos.",
+                    },
                     {"role": "user", "content": prompt},
                 ]
                 response = await client.create_chat_completion(
@@ -245,12 +375,15 @@ class MetadataExtractorService:
                 parsed = _parse_llm_json_response(response_text)
                 if parsed:
                     return DocumentMetadata(
-                        title=parsed.get("title", ""),
-                        authors=parsed.get("authors", ""),
-                        organizations_and_mentions=parsed.get("organizations_and_mentions", ""),
-                        document_type=parsed.get("document_type", ""),
-                        date_or_location=parsed.get("date_or_location", ""),
-                        summary=parsed.get("summary", ""),
+                        title=str(parsed.get("title", "")),
+                        authors=str(parsed.get("authors", "")),
+                        organizations_and_mentions=str(
+                            parsed.get("organizations_and_mentions", "")
+                        ),
+                        document_type=str(parsed.get("document_type", "")),
+                        date_or_location=str(parsed.get("date_or_location", "")),
+                        summary=str(parsed.get("summary", "")),
+                        table_of_contents=toc,
                     )
                 logger.warning(
                     "LLM returned unparseable metadata for '%s', using fallback.",
@@ -263,5 +396,9 @@ class MetadataExtractorService:
                     exc_info=True,
                 )
 
-        # Deterministic fallback
-        return self.extract_fallback(filename, full_text, native_metadata)
+        return self.extract_fallback(
+            filename,
+            full_text,
+            native_metadata,
+            structural_headings=structural_headings,
+        )

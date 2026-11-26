@@ -8,6 +8,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.core.security import TokenError, decode_access_token
 from app.db.session import get_db_session
 from app.models.conversation import Conversation
@@ -72,11 +73,11 @@ async def get_current_active_user(
 
 
 def is_workspace_accessible(workspace: Workspace, user: User) -> bool:
-    """Return True if user is admin, workspace is unowned (legacy), or user owns it."""
+    """Return True if user is admin, owns the workspace, or legacy unowned access is enabled."""
     if user.role == "admin":
         return True
     if workspace.owner_id is None:
-        return True
+        return bool(get_settings().allow_legacy_unowned_access)
     return workspace.owner_id == user.id
 
 
@@ -84,6 +85,8 @@ async def get_authorized_workspace(
     workspace_id: uuid.UUID,
     session: AsyncSession,
     current_user: User,
+    *,
+    require_write: bool = False,
 ) -> Workspace:
     """Fetch workspace by ID and enforce tenant ownership (404 missing, 403 forbidden)."""
     workspace = await session.get(Workspace, workspace_id)
@@ -97,6 +100,11 @@ async def get_authorized_workspace(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to access this workspace.",
         )
+    if require_write and workspace.owner_id is None and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to modify this workspace.",
+        )
     return workspace
 
 
@@ -104,19 +112,32 @@ async def get_authorized_conversation(
     conversation_id: uuid.UUID,
     session: AsyncSession,
     current_user: User,
+    *,
+    include_messages: bool = False,
+    require_write: bool = False,
 ) -> Conversation:
     """Fetch conversation and enforce owner/workspace tenant isolation."""
-    conversation = await conversation_service.get_conversation(
-        db=session,
-        conversation_id=conversation_id,
-    )
+    if include_messages:
+        conversation = await conversation_service.get_conversation(
+            db=session,
+            conversation_id=conversation_id,
+        )
+    else:
+        conversation = await conversation_service.get_conversation_record(
+            db=session,
+            conversation_id=conversation_id,
+        )
+
     if current_user.role == "admin":
         return conversation
 
-    if (
-        conversation.owner_id is not None
-        and conversation.owner_id != current_user.id
-    ):
+    if conversation.owner_id is None:
+        if require_write or not get_settings().allow_legacy_unowned_access:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to access this conversation.",
+            )
+    elif conversation.owner_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to access this conversation.",

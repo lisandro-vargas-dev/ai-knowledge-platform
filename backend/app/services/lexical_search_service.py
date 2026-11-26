@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
 from typing import Iterable
 
 from app.models.document_chunk import DocumentChunk
 
+
+def fold_accents(text: str) -> str:
+    """Fold Unicode diacritics/accents via NFKD normalization (e.g. 'López' -> 'Lopez')."""
+    if not text:
+        return ""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    )
+
+
 DEFAULT_STOPWORDS: frozenset[str] = frozenset(
     {
+        # English stopwords
         "a",
         "about",
         "above",
@@ -140,6 +152,187 @@ DEFAULT_STOPWORDS: frozenset[str] = frozenset(
         "yours",
         "yourself",
         "yourselves",
+        # Spanish stopwords (accent-folded)
+        "acerca",
+        "ademas",
+        "ahi",
+        "ahora",
+        "al",
+        "algo",
+        "algun",
+        "alguna",
+        "algunas",
+        "algunos",
+        "alli",
+        "ante",
+        "antes",
+        "aquel",
+        "aquella",
+        "aquellas",
+        "aquellos",
+        "aqui",
+        "asi",
+        "aun",
+        "aunque",
+        "bajo",
+        "bastante",
+        "cada",
+        "casi",
+        "como",
+        "con",
+        "contra",
+        "cual",
+        "cuales",
+        "cuando",
+        "cuanto",
+        "cuantos",
+        "cuya",
+        "cuyas",
+        "cuyo",
+        "cuyos",
+        "de",
+        "del",
+        "desde",
+        "despues",
+        "donde",
+        "durante",
+        "e",
+        "el",
+        "ella",
+        "ellas",
+        "ellos",
+        "en",
+        "entre",
+        "es",
+        "esa",
+        "esas",
+        "ese",
+        "eso",
+        "esos",
+        "esta",
+        "estaba",
+        "estaban",
+        "estado",
+        "estan",
+        "estas",
+        "este",
+        "esto",
+        "estos",
+        "estuvo",
+        "fue",
+        "fueron",
+        "ha",
+        "habia",
+        "habian",
+        "hacia",
+        "han",
+        "hasta",
+        "he",
+        "hemos",
+        "hubo",
+        "la",
+        "las",
+        "le",
+        "les",
+        "lo",
+        "los",
+        "luego",
+        "mas",
+        "mediante",
+        "menos",
+        "mi",
+        "mientras",
+        "mis",
+        "misma",
+        "mismo",
+        "mismos",
+        "mucha",
+        "muchas",
+        "mucho",
+        "muchos",
+        "muy",
+        "nada",
+        "nadie",
+        "ni",
+        "ningun",
+        "ninguna",
+        "ninguno",
+        "nos",
+        "nosotros",
+        "nuestra",
+        "nuestro",
+        "nunca",
+        "o",
+        "otra",
+        "otras",
+        "otro",
+        "otros",
+        "para",
+        "pero",
+        "poca",
+        "pocas",
+        "poco",
+        "pocos",
+        "por",
+        "porque",
+        "puede",
+        "pueden",
+        "que",
+        "quien",
+        "quienes",
+        "se",
+        "sea",
+        "sean",
+        "segun",
+        "ser",
+        "sera",
+        "seran",
+        "si",
+        "sido",
+        "siempre",
+        "siendo",
+        "sino",
+        "sobre",
+        "solamente",
+        "solo",
+        "su",
+        "sus",
+        "tal",
+        "tales",
+        "tambien",
+        "tampoco",
+        "tan",
+        "tanta",
+        "tantas",
+        "tanto",
+        "tantos",
+        "te",
+        "tener",
+        "tenia",
+        "tiene",
+        "tienen",
+        "toda",
+        "todas",
+        "todavia",
+        "todo",
+        "todos",
+        "tras",
+        "tu",
+        "tus",
+        "tuvo",
+        "u",
+        "un",
+        "una",
+        "unas",
+        "unos",
+        "usted",
+        "ustedes",
+        "va",
+        "van",
+        "vosotros",
+        "y",
+        "ya",
+        "yo",
     }
 )
 
@@ -166,15 +359,25 @@ class LexicalSearchService:
         )
 
     def tokenize(self, text: str) -> list[str]:
-        """Lowercase, strip punctuation, tokenize on whitespace, and filter stopwords."""
+        """Fold accents, lowercase, strip punctuation, tokenize, and filter stopwords."""
         if not text or not text.strip():
             return []
-        cleaned = _PUNCTUATION_PATTERN.sub(" ", text.lower())
+        folded = fold_accents(text).lower()
+        cleaned = _PUNCTUATION_PATTERN.sub(" ", folded)
         return [
             token
             for token in cleaned.split()
             if token and token not in self.stopwords
         ]
+
+    def sanitize_fts_query(self, query: str) -> str:
+        """Return a safe whitespace-separated query string stripped of FTS operators/punctuation."""
+        tokens = self.tokenize(query)
+        if tokens:
+            return " ".join(tokens)
+        folded = fold_accents(query).lower()
+        cleaned = _PUNCTUATION_PATTERN.sub(" ", folded)
+        return " ".join(tok for tok in cleaned.split() if tok)
 
     @classmethod
     def build_searchable_text(

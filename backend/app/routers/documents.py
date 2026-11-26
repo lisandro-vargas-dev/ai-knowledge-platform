@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import (
     APIRouter,
@@ -25,7 +26,6 @@ from app.schemas.document import (
     DocumentChunkListResponse,
     DocumentChunkResponse,
     DocumentChunksResponse,
-    DocumentDetailResponse,
     DocumentListResponse,
     DocumentResponse,
     resolve_content_type,
@@ -45,6 +45,8 @@ document_chunks_router = APIRouter(
 _document_service: DocumentService | None = None
 MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
 UPLOAD_READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
+MAX_FILENAME_LENGTH = 255
+_FILENAME_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 ALLOWED_MIME_TYPES_BY_EXT: dict[str, frozenset[str]] = {
     ".pdf": frozenset({"application/pdf", "application/x-pdf", "application/octet-stream"}),
@@ -69,6 +71,29 @@ def set_document_service(service: DocumentService | None) -> None:
     _document_service = service
 
 
+def _sanitize_upload_filename(raw_filename: str | None) -> str:
+    """Normalize uploaded filename to a safe single-segment basename <= 255 chars."""
+    if not raw_filename:
+        raise HTTPException(
+            status_code=422,
+            detail="Filename must not be empty.",
+        )
+    normalized_path = raw_filename.replace("\\", "/")
+    basename = Path(normalized_path).name
+    clean_name = _FILENAME_CONTROL_CHARS_RE.sub("", basename).strip()
+    if not clean_name or clean_name in {".", ".."}:
+        raise HTTPException(
+            status_code=422,
+            detail="Filename must not be empty or a directory traversal reference.",
+        )
+    if len(clean_name) > MAX_FILENAME_LENGTH:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Filename exceeds the maximum length of {MAX_FILENAME_LENGTH} characters.",
+        )
+    return clean_name
+
+
 def _serialize_document(
     document: Document,
     *,
@@ -82,6 +107,7 @@ def _serialize_document(
         filename=document.filename,
         file_type=document.file_type,
         content_type=resolve_content_type(document.file_type),
+        content_hash=document.content_hash,
         file_size_bytes=file_size_bytes,
         chunk_count=chunk_count,
         status=document.status,
@@ -91,21 +117,17 @@ def _serialize_document(
 
 
 async def _read_validated_upload(upload: UploadFile) -> tuple[str, bytes]:
-    """Validate upload filename, MIME type, and 20 MB size limit, returning bytes."""
-    if not upload.filename:
-        raise HTTPException(
-            status_code=422,
-            detail="Filename must not be empty.",
-        )
+    """Validate sanitized filename, MIME type, PDF magic header, and 20 MB size cap."""
+    filename = _sanitize_upload_filename(upload.filename)
 
-    ext = Path(upload.filename).suffix.lower()
+    ext = Path(filename).suffix.lower()
     if ext in ALLOWED_MIME_TYPES_BY_EXT and upload.content_type:
         normalized_mime = upload.content_type.split(";")[0].strip().lower()
         if normalized_mime and normalized_mime not in ALLOWED_MIME_TYPES_BY_EXT[ext]:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Unsupported MIME type '{normalized_mime}' for '{upload.filename}'."
+                    f"Unsupported MIME type '{normalized_mime}' for '{filename}'."
                 ),
             )
 
@@ -129,7 +151,14 @@ async def _read_validated_upload(upload: UploadFile) -> tuple[str, bytes]:
             )
         chunks.append(chunk)
 
-    return upload.filename, b"".join(chunks)
+    payload = b"".join(chunks)
+    if ext == ".pdf" and payload and not payload.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid PDF file '{filename}': missing %PDF- header bytes.",
+        )
+
+    return filename, payload
 
 
 @router.post(
@@ -142,16 +171,18 @@ async def upload_document(
     workspace_id: uuid.UUID,
     file: Optional[list[UploadFile]] = File(default=None),
     files: Optional[list[UploadFile]] = File(default=None),
+    on_duplicate: Literal["reject", "replace"] = Query(
+        default="reject",
+        description="Duplicate content_hash policy: 'reject' (HTTP 409) or 'replace'.",
+    ),
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
     current_user: User = Depends(get_current_active_user),
 ) -> DocumentResponse | list[DocumentResponse]:
-    """Upload one or multiple TXT, Markdown, or PDF documents.
-
-    Preserves single-object response when uploading a single ``file`` field,
-    and returns a list when uploading via ``files`` or multiple ``file`` parts.
-    """
-    await get_authorized_workspace(workspace_id, session, current_user)
+    """Upload one or multiple TXT, Markdown, or PDF documents."""
+    await get_authorized_workspace(
+        workspace_id, session, current_user, require_write=True
+    )
     is_batch = files is not None
     uploads: list[UploadFile] = []
     if files:
@@ -178,6 +209,7 @@ async def upload_document(
             filename=filename,
             content=content,
             session=session,
+            on_duplicate=on_duplicate,
         )
         chunk_count, _ = await service.get_document_stats(document.id, session)
         single_response = _serialize_document(
@@ -191,6 +223,7 @@ async def upload_document(
         workspace_id=workspace_id,
         files=validated_files,
         session=session,
+        on_duplicate=on_duplicate,
     )
     return [
         _serialize_document(
@@ -241,7 +274,7 @@ async def list_documents(
 
 @router.get(
     "/{document_id}",
-    response_model=DocumentDetailResponse,
+    response_model=DocumentResponse,
     summary="Retrieve document details and chunk count",
 )
 async def get_document(
@@ -250,21 +283,20 @@ async def get_document(
     session: AsyncSession = Depends(get_db_session),
     service: DocumentService = Depends(get_document_service),
     current_user: User = Depends(get_current_active_user),
-) -> DocumentDetailResponse:
+) -> DocumentResponse:
     """Retrieve metadata, processing status, and chunk count for a document."""
     await get_authorized_workspace(workspace_id, session, current_user)
-    document, chunk_count = await service.get_document(
+    document, _ = await service.get_document(
         workspace_id=workspace_id,
         document_id=document_id,
         session=session,
     )
-    _, file_size_bytes = await service.get_document_stats(document.id, session)
-    base = _serialize_document(
+    chunk_count, file_size_bytes = await service.get_document_stats(document.id, session)
+    return _serialize_document(
         document,
         chunk_count=chunk_count,
         file_size_bytes=file_size_bytes,
-    ).model_dump()
-    return DocumentDetailResponse(**base)
+    )
 
 
 @router.get(
@@ -311,7 +343,9 @@ async def delete_document(
     current_user: User = Depends(get_current_active_user),
 ) -> None:
     """Delete a document, cascading deletion to all its chunks."""
-    await get_authorized_workspace(workspace_id, session, current_user)
+    await get_authorized_workspace(
+        workspace_id, session, current_user, require_write=True
+    )
     await service.delete_document(
         workspace_id=workspace_id,
         document_id=document_id,

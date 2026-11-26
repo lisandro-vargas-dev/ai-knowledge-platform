@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import pytest
+import pypdf
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+    TextStringObject,
+)
 
 from app.services.text_extractor import (
     CorruptedDocumentError,
@@ -33,6 +43,59 @@ def _make_sample_pdf(text: str = "Test PDF Page Content") -> bytes:
     return pdf
 
 
+def _make_multipage_pdf(
+    pages_lines: list[list[str]],
+    *,
+    title: str | None = None,
+    author: str | None = None,
+    outline_items: list[tuple[str, int]] | None = None,
+) -> bytes:
+    """Generate a valid multi-page PDF with Helvetica Type1 font, metadata, and bookmarks."""
+    writer = pypdf.PdfWriter()
+    font_dict = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+
+    for lines in pages_lines:
+        page = writer.add_blank_page(width=612, height=792)
+        ops = ["BT", "/F1 12 Tf", "72 740 Td", "14 TL"]
+        for idx, ln in enumerate(lines):
+            escaped = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            if idx == 0:
+                ops.append(f"({escaped}) Tj")
+            else:
+                ops.append(f"T* ({escaped}) Tj")
+        ops.append("ET")
+        stream_obj = DecodedStreamObject()
+        stream_obj.set_data("\n".join(ops).encode("latin-1", errors="replace"))
+        stream_ref = writer._add_object(stream_obj)
+        font_ref = writer._add_object(font_dict)
+        page[NameObject("/Contents")] = stream_ref
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+
+    meta: dict[str, str] = {}
+    if title:
+        meta["/Title"] = title
+    if author:
+        meta["/Author"] = author
+    if meta:
+        writer.add_metadata(meta)
+
+    if outline_items:
+        for bm_title, page_index in outline_items:
+            writer.add_outline_item(bm_title, page_index)
+
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 class TestTextExtractor:
     """Tests for text extraction across supported file types."""
 
@@ -54,6 +117,24 @@ class TestTextExtractor:
         assert len(sections) == 1
         assert "# Title" in sections[0].content
         assert sections[0].metadata["source_type"] == "md"
+
+    def test_extract_txt_and_md_preserve_years_and_roman_numerals(self) -> None:
+        md = (
+            "# Parte I\n\n2024\n\nI\n\nIV\n\nContenido de historia del ano 2001."
+        ).encode("utf-8")
+        sections = self.extractor.extract("chronology.md", md)
+        content = sections[0].content
+        assert "2024" in content
+        assert "\nI\n" in content
+        assert "\nIV\n" in content
+        assert "2001" in content
+
+    def test_extract_cp1252_spanish_text_without_replacement_chars(self) -> None:
+        raw = "Educación productiva y diseño en Cochabamba — año 2024".encode("cp1252")
+        sections = self.extractor.extract("cp1252.txt", raw)
+        assert "Educación productiva y diseño" in sections[0].content
+        assert "año 2024" in sections[0].content
+        assert "\ufffd" not in sections[0].content
 
     def test_extract_pdf(self) -> None:
         pdf_bytes = _make_sample_pdf("Page content extracted successfully")
@@ -83,6 +164,14 @@ class TestTextExtractor:
         with pytest.raises(CorruptedDocumentError, match="Failed to parse PDF document"):
             self.extractor.extract("broken.pdf", b"%PDF-1.4\n%%corrupted-binary-stream")
 
+    def test_image_only_zero_text_pdf_raises_clear_empty_document_error(self) -> None:
+        writer = pypdf.PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        buf = io.BytesIO()
+        writer.write(buf)
+        with pytest.raises(EmptyDocumentError, match="scanned or image-only PDF"):
+            self.extractor.extract("scanned.pdf", buf.getvalue())
+
     def test_non_utf8_and_nul_bytes_handled_resiliently(self) -> None:
         non_utf8 = b"Header \xff\xfe\x80\x81 resilient body\x00with nul"
         sections = self.extractor.extract("latin_or_bad.txt", non_utf8)
@@ -94,12 +183,13 @@ class TestTextExtractor:
         with pytest.raises(EmptyDocumentError):
             self.extractor.extract("only_nuls.md", b"\x00\x00\x00")
 
-    def test_normalize_text_removes_isolated_page_numbers(self) -> None:
-        """Isolated Arabic and Roman page numbers should be filtered out."""
+    def test_normalize_text_removes_isolated_page_numbers_but_keeps_years(self) -> None:
+        """Isolated Arabic and Roman page numbers should be filtered out, preserving years."""
         text = (
             "ii\n\n"
             "La Fabrica Educativa y el Operador\n\n"
             "15\n\n"
+            "2024\n\n"
             "Jorge Lopez Lafuente\n\n"
             "- 023 -\n\n"
             "– iv –\n\n"
@@ -110,9 +200,24 @@ class TestTextExtractor:
         assert "15" not in normalized.split()
         assert "023" not in normalized
         assert "iv" not in normalized.split()
+        assert "2024" in normalized.split()
         assert "La Fabrica Educativa y el Operador" in normalized
         assert "Jorge Lopez Lafuente" in normalized
         assert "Final paragraph content." in normalized
+
+    def test_normalize_text_joins_hyphenated_wraps_without_breaking_compounds(self) -> None:
+        """Hyphenated line wraps (including uppercase & soft hyphens) join cleanly."""
+        raw_text = (
+            "La TRANSFOR-\n"
+            "MACION digital y edu-\n"
+            "cacion de alto impacto con self-\n"
+            "attention y micro\u00adservicios."
+        )
+        normalized = self.extractor.normalize_text(raw_text, is_pdf=True)
+        assert "TRANSFORMACION" in normalized
+        assert "educacion" in normalized
+        assert "self-attention" in normalized
+        assert "microservicios." in normalized
 
     def test_normalize_text_joins_hard_line_breaks_and_fixes_punctuation(self) -> None:
         """Hard line breaks within sentences are joined and loose punctuation is corrected."""
@@ -129,9 +234,7 @@ class TestTextExtractor:
         assert "Founder, Jala Group" in normalized
         assert "ancho de pagina." in normalized
         assert "Segundo parrafo independiente." in normalized
-        # Paragraph break preserved
         assert "\n\n" in normalized
-        # Single newline within paragraph was joined
         assert "La Fabrica Educativa y el\nOperador" not in normalized
 
     def test_extract_pdf_drops_pages_with_only_page_numbers(self) -> None:
@@ -139,3 +242,53 @@ class TestTextExtractor:
         pdf_bytes = _make_sample_pdf("ii")
         with pytest.raises(EmptyDocumentError, match="PDF document contains no extractable text"):
             self.extractor.extract("page_number_only.pdf", pdf_bytes)
+
+    def test_single_pass_pdf_strips_repeated_headers_footers_and_extracts_outline(self) -> None:
+        """Multi-page PDF extraction removes running headers/footers and captures bookmarks."""
+        pages = [
+            [
+                "La Fabrica Educativa - Running Header",
+                "Portada del libro",
+                "Pagina 1",
+            ],
+            [
+                "La Fabrica Educativa - Running Header",
+                "Prologo: Contexto historico",
+                "Pagina 2",
+            ],
+            [
+                "La Fabrica Educativa - Running Header",
+                "Capitulo 1: Fundamentos del modelo educativo",
+                "Pagina 3",
+            ],
+            [
+                "La Fabrica Educativa - Running Header",
+                "Capitulo 2: Aplicacion practica en software",
+                "Pagina 4",
+            ],
+        ]
+        pdf_bytes = _make_multipage_pdf(
+            pages,
+            title="La Fabrica Educativa",
+            author="Jorge Lopez Lafuente",
+            outline_items=[
+                ("Prologo", 1),
+                ("Capitulo 1: Fundamentos", 2),
+                ("Capitulo 2: Aplicacion", 3),
+            ],
+        )
+
+        file_type, sections, native_meta = self.extractor.extract_document_data(
+            "libro.pdf", pdf_bytes
+        )
+        assert file_type == "pdf"
+        assert len(sections) == 4
+        for sec in sections:
+            assert "Running Header" not in sec.content
+            assert "Pagina" not in sec.content
+
+        assert native_meta["title"] == "La Fabrica Educativa"
+        assert native_meta["author"] == "Jorge Lopez Lafuente"
+        assert len(native_meta["outline"]) == 3
+        assert native_meta["outline"][1]["title"] == "Capitulo 1: Fundamentos"
+        assert native_meta["outline"][1]["page"] == 3

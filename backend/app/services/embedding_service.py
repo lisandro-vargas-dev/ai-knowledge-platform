@@ -11,6 +11,7 @@ import hashlib
 import logging
 import math
 import re
+import unicodedata
 from typing import Any, Optional
 
 import openai
@@ -55,7 +56,12 @@ class EmbeddingService:
     @staticmethod
     def _build_mock_embedding(text: str, dimensions: int) -> list[float]:
         """Generate a deterministic normalized vector embedding for local mock mode."""
-        words = re.findall(r"\w+", text.lower())
+        folded = "".join(
+            ch
+            for ch in unicodedata.normalize("NFKD", text)
+            if not unicodedata.combining(ch)
+        )
+        words = re.findall(r"\w+", folded.lower())
         vec = [0.0] * dimensions
         for word in words:
             digest = hashlib.md5(word.encode("utf-8")).digest()
@@ -107,55 +113,67 @@ class EmbeddingService:
             ]
 
         assert self._client is not None
-        create_kwargs: dict[str, Any] = {
-            "input": texts,
-            "model": resolved_model,
-        }
-        if self._settings.embedding_send_dimensions:
-            create_kwargs["dimensions"] = expected_dim
-
-        try:
-            response = await self._client.embeddings.create(**create_kwargs)
-        except Exception as exc:
-            raise map_openai_exception(exc, operation="embedding generation") from exc
-
-        # Sort items by index to guarantee input ordering, handling None values gracefully
-        data_items = getattr(response, "data", None) or []
-
-        def _resolve_item_index(pair: tuple[int, Any]) -> int:
-            fallback_idx, item = pair
-            idx = getattr(item, "index", None)
-            return idx if isinstance(idx, int) else fallback_idx
-
-        sorted_data = [
-            item
-            for _, item in sorted(
-                enumerate(data_items),
-                key=_resolve_item_index,
-            )
-        ]
-
-        if getattr(response, "usage", None) is not None:
-            usage = response.usage
-            prompt_tokens = getattr(usage, "prompt_tokens", None) or 0
-            total_tokens = getattr(usage, "total_tokens", None) or 0
-            logger.debug(
-                "Embedding usage: prompt_tokens=%d, total_tokens=%d",
-                prompt_tokens,
-                total_tokens,
-            )
-
+        batch_size = max(1, int(getattr(self._settings, "embedding_batch_size", 32)))
         embeddings: list[list[float]] = []
 
-        for item in sorted_data:
-            raw_vec = getattr(item, "embedding", None)
-            if raw_vec is None:
-                raise LLMError("Provider returned an empty or missing embedding vector.")
-            vec = list(raw_vec)
-            if len(vec) != expected_dim:
-                raise LLMError(
-                    f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start : start + batch_size]
+            create_kwargs: dict[str, Any] = {
+                "input": batch,
+                "model": resolved_model,
+            }
+            if self._settings.embedding_send_dimensions:
+                create_kwargs["dimensions"] = expected_dim
+
+            try:
+                response = await self._client.embeddings.create(**create_kwargs)
+            except Exception as exc:
+                raise map_openai_exception(exc, operation="embedding generation") from exc
+
+            data_items = getattr(response, "data", None) or []
+
+            def _resolve_item_index(pair: tuple[int, Any]) -> int:
+                fallback_idx, item = pair
+                idx = getattr(item, "index", None)
+                return idx if isinstance(idx, int) else fallback_idx
+
+            sorted_data = [
+                item
+                for _, item in sorted(
+                    enumerate(data_items),
+                    key=_resolve_item_index,
                 )
-            embeddings.append(vec)
+            ]
+
+            if getattr(response, "usage", None) is not None:
+                usage = response.usage
+                prompt_tokens = getattr(usage, "prompt_tokens", None) or 0
+                total_tokens = getattr(usage, "total_tokens", None) or 0
+                logger.debug(
+                    "Embedding usage (batch start=%d size=%d): prompt_tokens=%d, total_tokens=%d",
+                    start,
+                    len(batch),
+                    prompt_tokens,
+                    total_tokens,
+                )
+
+            batch_embeddings: list[list[float]] = []
+            for item in sorted_data:
+                raw_vec = getattr(item, "embedding", None)
+                if raw_vec is None:
+                    raise LLMError("Provider returned an empty or missing embedding vector.")
+                vec = list(raw_vec)
+                if len(vec) != expected_dim:
+                    raise LLMError(
+                        f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
+                    )
+                batch_embeddings.append(vec)
+
+            if len(batch_embeddings) != len(batch):
+                raise LLMError(
+                    f"Embedding count mismatch: expected {len(batch)} vectors for batch, "
+                    f"got {len(batch_embeddings)}."
+                )
+            embeddings.extend(batch_embeddings)
 
         return embeddings

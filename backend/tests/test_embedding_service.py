@@ -302,3 +302,53 @@ class TestEmbeddingService:
         assert len(results) == 2
         # When item_0 has index 1 and item_1 has fallback index 1:
         # Both are converted and processed without any TypeError.
+
+    async def test_generate_embeddings_splits_into_configured_sub_batches_and_validates_count(
+        self,
+    ) -> None:
+        """Large input lists split cleanly across embedding_batch_size and detect count mismatch."""
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            embedding_model="text-embedding-3-small",
+            embedding_dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
+            embedding_batch_size=2,
+            openai_api_key="sk-test-key",
+        )
+        batch1_resp = MagicMock()
+        batch1_resp.data = [_make_mock_item(0, _make_vector(0.1)), _make_mock_item(1, _make_vector(0.2))]
+        batch1_resp.usage = None
+
+        batch2_resp = MagicMock()
+        batch2_resp.data = [_make_mock_item(0, _make_vector(0.3))]
+        batch2_resp.usage = None
+
+        mock_client = MagicMock()
+        mock_client.embeddings.create = AsyncMock(side_effect=[batch1_resp, batch2_resp])
+
+        service = EmbeddingService(settings=settings, client=mock_client)
+        results = await service.generate_embeddings(["Text A", "Text B", "Text C"])
+
+        assert len(results) == 3
+        assert results[0] == _make_vector(0.1)
+        assert results[1] == _make_vector(0.2)
+        assert results[2] == _make_vector(0.3)
+        assert mock_client.embeddings.create.await_count == 2
+
+        # Mismatched count in response raises LLMError
+        bad_resp = MagicMock()
+        bad_resp.data = [_make_mock_item(0, _make_vector(0.1))]
+        bad_resp.usage = None
+        mock_client.embeddings.create = AsyncMock(return_value=bad_resp)
+        with pytest.raises(LLMError, match="Embedding count mismatch"):
+            await service.generate_embeddings(["Text A", "Text B"])
+
+    async def test_mock_embedding_folds_spanish_accents(self) -> None:
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            embedding_dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
+            openai_api_key="mock-key",
+        )
+        service = EmbeddingService(settings=settings)
+        vec_accented = await service.generate_embedding("Jorge López Fábrica")
+        vec_plain = await service.generate_embedding("Jorge Lopez Fabrica")
+        assert vec_accented == vec_plain

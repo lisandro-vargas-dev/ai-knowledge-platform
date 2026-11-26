@@ -1,51 +1,138 @@
-"""Text chunking service with recursive splitting and configurable overlap."""
+"""Text chunking service with recursive splitting, heading tracking, and overlap."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import Any, List, Sequence
 
 from app.services.text_extractor import ExtractedSection
 
 # Patterns for detecting section/chapter headings
 _HEADING_PATTERNS = [
-    # Markdown headings
-    re.compile(r"^(#{1,4})\s+(.+)$", re.MULTILINE),
-    # "Capítulo X", "Chapter X", "CAPÍTULO X"
+    # Markdown headings (# .. ####)
+    re.compile(r"^(#{1,4})\s+(.+)$"),
+    # "Capítulo X", "Chapter X", "Parte X", "Sección X", "Anexo X"
     re.compile(
-        r"^(Cap[íi]tulo|Chapter|CAPÍTULO|CHAPTER)\s+(\d+|[IVXLCDM]+)[.:)—–\-]?\s*(.*)",
-        re.IGNORECASE | re.MULTILINE,
+        r"^(Cap[íi]tulo|Chapter|Parte|Part|Secci[óo]n|Section|Anexo)\s+"
+        r"(\d+|[IVXLCDM]+|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|"
+        r"primero|segundo|tercero|cuarto|quinto|one|two|three|four|five)\b[.:)—–\-]?\s*(.*)$",
+        re.IGNORECASE,
     ),
-    # "Prólogo", "Epílogo", "Introducción", "Conclusión", etc.
+    # Named structural sections in Spanish & English
     re.compile(
-        r"^(Prólogo|Prologue|Epílogo|Epilogue|Introducción|Introduction|Conclusión|Conclusion|Prefacio|Preface|Apéndice|Appendix)\b[.:)—–\-]?\s*(.*)",
-        re.IGNORECASE | re.MULTILINE,
+        r"^(Pr[óo]logo|Prologue|Ep[íi]logo|Epilogue|Introducci[óo]n|Introduction|"
+        r"Conclusi[óo]n|Conclusions?|Prefacio|Preface|Ap[ée]ndice|Appendix|"
+        r"[ÍI]ndice(?:\s+de\s+contenidos?)?|Tabla\s+de\s+[Cc]ontenidos?|"
+        r"Table\s+of\s+Contents|Bibliograf[íi]a|Bibliography|Referencias|References|"
+        r"Acerca\s+del\s+Autor|About\s+the\s+Author|Glosario|Glossary|"
+        r"Agradecimientos|Acknowledgments?|Resumen|Abstract)\b[.:)—–\-]?\s*(.*)$",
+        re.IGNORECASE,
     ),
-    # Numbered sections: "1.", "1.1", "2.3.1"
-    re.compile(r"^(\d+(?:\.\d+)*)[.)\s]+\s*([A-ZÁÉÍÓÚÑ].{2,80})$", re.MULTILINE),
+    # Numbered sections: "1.", "1.1", "2.3.1 Title"
+    re.compile(r"^(\d+(?:\.\d+)*)[.)]\s+([A-ZÁÉÍÓÚÜÑ][^\n]{2,78})$"),
 ]
+
+_ALL_CAPS_HEADING_RE = re.compile(
+    r"^[A-ZÁÉÍÓÚÜÑ0-9][A-ZÁÉÍÓÚÜÑ0-9\s:,\-–—/()]{2,78}$"
+)
+_TOC_CUES_RE = re.compile(
+    r"(?:^|\b)(?:[íi]ndice|tabla\s+de\s+contenidos?|table\s+of\s+contents|contenido|contents)(?:\b|:)",
+    re.IGNORECASE,
+)
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate token count conservatively using ~4 characters per token."""
+    if not text:
+        return 0
+    return (len(text) + 3) // 4
+
+
+def _match_heading_line(line: str) -> str:
+    """Return cleaned heading string if a single line is a structural heading, else ''."""
+    stripped = line.strip()
+    if not stripped or len(stripped) > 120:
+        return ""
+    for pattern in _HEADING_PATTERNS:
+        match = pattern.match(stripped)
+        if match:
+            # Avoid misclassifying long numbered prose sentences as section headings
+            if pattern is _HEADING_PATTERNS[-1] and (
+                stripped.endswith(",") or stripped.endswith(";") or len(stripped.split()) > 12
+            ):
+                continue
+            return stripped[:120]
+
+    # Standalone ALL-CAPS heading (at least 2 alpha chars, no lowercase, no trailing sentence period)
+    if (
+        4 <= len(stripped) <= 80
+        and not stripped.endswith((".", ",", ";"))
+        and _ALL_CAPS_HEADING_RE.match(stripped)
+        and sum(1 for ch in stripped if ch.isalpha()) >= 3
+        and not re.fullmatch(r"[IVXLCDM\s\-–—]+", stripped)
+    ):
+        return stripped
+    return ""
 
 
 def detect_section_heading(text: str) -> str:
-    """Detect the most prominent section/chapter heading in a text block.
-
-    Returns the heading text or empty string if none found.
-    """
+    """Detect the most prominent section/chapter heading in the top of a text block."""
     if not text:
         return ""
-    # Check only the first ~500 chars for headings (they appear at the top)
     sample = text[:500]
-    for pattern in _HEADING_PATTERNS:
-        match = pattern.search(sample)
-        if match:
-            # Return the full matched heading line, cleaned up
-            full_match = match.group(0).strip()
-            # Limit length
-            if len(full_match) > 120:
-                full_match = full_match[:120]
-            return full_match
+    for line in sample.splitlines():
+        heading = _match_heading_line(line)
+        if heading:
+            return heading
     return ""
+
+
+def extract_document_headings(
+    sections: Sequence[ExtractedSection],
+    *,
+    max_items: int = 25,
+) -> list[str]:
+    """Scan all extracted sections for structural headings, preserving order without duplicates."""
+    headings: list[str] = []
+    seen: set[str] = set()
+    for section in sections:
+        in_code_fence = False
+        for raw_line in section.content.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("```"):
+                in_code_fence = not in_code_fence
+                continue
+            if in_code_fence:
+                continue
+            heading = _match_heading_line(stripped)
+            if not heading:
+                continue
+            key = heading.lower()
+            if key not in seen:
+                seen.add(key)
+                headings.append(heading)
+                if len(headings) >= max_items:
+                    return headings
+    return headings
+
+
+def _is_toc_like(text: str) -> bool:
+    """Return True if a chunk appears to be a Table of Contents / Índice."""
+    if not text:
+        return False
+    if _TOC_CUES_RE.search(text[:200]):
+        return True
+    chapter_mentions = len(
+        re.findall(r"\b(?:cap[íi]tulo|chapter|pr[óo]logo|ep[íi]logo)\b", text, re.IGNORECASE)
+    )
+    return chapter_mentions >= 3
+
+
+def _looks_like_cover(text: str) -> bool:
+    """Return True if a short Page 1 chunk resembles a document cover / title page."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return 1 <= len(lines) <= 6 and len(text) < 280
 
 
 @dataclass
@@ -60,12 +147,12 @@ class ChunkItem:
 
 
 class TextChunker:
-    """Configurable text chunker with overlap and recursive splitting."""
+    """Configurable text chunker with overlap, heading tracking, and recursive splitting."""
 
     def __init__(
         self,
-        chunk_size: int = 500,
-        chunk_overlap: int = 50,
+        chunk_size: int = 1000,
+        chunk_overlap: int = 150,
         min_chunk_chars: int = 120,
     ) -> None:
         if chunk_size <= 0:
@@ -111,34 +198,87 @@ class TextChunker:
             min_chunk_chars=min_chunk_chars,
         )
 
+    @staticmethod
+    def _split_section_by_headings(
+        content: str,
+        initial_heading: str,
+    ) -> list[tuple[str, str]]:
+        """Split a section's text whenever a structural heading line appears (preserving TOC blocks)."""
+        stripped_content = content.strip()
+        if not stripped_content:
+            return []
+
+        # Keep Table of Contents blocks intact under their TOC heading instead of shattering each line
+        if _TOC_CUES_RE.search(stripped_content[:200]):
+            lines = [ln.strip() for ln in stripped_content.splitlines() if ln.strip()]
+            long_prose_lines = [ln for ln in lines if len(ln) > 160]
+            if not long_prose_lines:
+                toc_heading = detect_section_heading(stripped_content) or initial_heading
+                return [(toc_heading, stripped_content)]
+
+        blocks: list[tuple[str, list[str]]] = []
+        current_heading = initial_heading
+        current_lines: list[str] = []
+        in_code_fence = False
+
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code_fence = not in_code_fence
+                current_lines.append(line)
+                continue
+
+            matched_heading = "" if in_code_fence else _match_heading_line(stripped)
+            if matched_heading and matched_heading != current_heading:
+                prior_text = "\n".join(current_lines).strip()
+                if prior_text:
+                    blocks.append((current_heading, current_lines))
+                current_heading = matched_heading
+                current_lines = [line]
+            else:
+                if matched_heading and not current_heading:
+                    current_heading = matched_heading
+                current_lines.append(line)
+
+        tail_text = "\n".join(current_lines).strip()
+        if tail_text:
+            blocks.append((current_heading, current_lines))
+
+        return [(heading, "\n".join(lines).strip()) for heading, lines in blocks]
+
     def chunk_sections(
         self,
         sections: List[ExtractedSection],
         min_chunk_chars: int | None = None,
     ) -> List[ChunkItem]:
-        """Chunk multiple extracted sections while preserving sequence and metadata."""
+        """Chunk multiple extracted sections while tracking headings per heading block."""
         all_chunks: List[ChunkItem] = []
         current_index = 0
         current_section_heading = ""
 
         for section in sections:
-            # Detect section heading from this section's content
-            heading = detect_section_heading(section.content)
-            if heading:
-                current_section_heading = heading
-
-            section_meta = dict(section.metadata)
-            if current_section_heading:
-                section_meta["section_heading"] = current_section_heading
-
-            section_chunks = self.chunk_text(
-                text=section.content,
-                metadata=section_meta,
-                start_index=current_index,
-                min_chunk_chars=0,
+            heading_blocks = self._split_section_by_headings(
+                section.content,
+                current_section_heading,
             )
-            all_chunks.extend(section_chunks)
-            current_index += len(section_chunks)
+            if not heading_blocks:
+                continue
+
+            for block_heading, block_text in heading_blocks:
+                if block_heading:
+                    current_section_heading = block_heading
+                section_meta = dict(section.metadata)
+                if block_heading:
+                    section_meta["section_heading"] = block_heading
+
+                section_chunks = self.chunk_text(
+                    text=block_text,
+                    metadata=section_meta,
+                    start_index=current_index,
+                    min_chunk_chars=0,
+                )
+                all_chunks.extend(section_chunks)
+                current_index += len(section_chunks)
 
         return self._consolidate_chunks(
             all_chunks,
@@ -146,13 +286,58 @@ class TextChunker:
             min_chunk_chars=min_chunk_chars,
         )
 
+    @staticmethod
+    def _can_merge_chunks(chunk_a: ChunkItem, chunk_b: ChunkItem) -> bool:
+        """Guard against merging across distinct sections or merging Page 1 cover into TOC."""
+        heading_a = str(chunk_a.metadata.get("section_heading") or "").strip()
+        heading_b = str(chunk_b.metadata.get("section_heading") or "").strip()
+        if heading_a and heading_b and heading_a != heading_b:
+            return False
+        if heading_a != heading_b and (heading_a or heading_b):
+            return False
+
+        page_a = chunk_a.metadata.get("page_number")
+        page_b = chunk_b.metadata.get("page_number")
+        if page_a == 1 and isinstance(page_b, int) and page_b > 1:
+            if _is_toc_like(chunk_b.content) or (
+                not heading_a and _looks_like_cover(chunk_a.content)
+            ):
+                return False
+
+        return True
+
+    @staticmethod
+    def _merge_chunk_metadata(first: ChunkItem, second: ChunkItem) -> dict[str, Any]:
+        """Merge metadata cleanly without overwriting newer section headings or page ranges."""
+        merged = dict(first.metadata)
+        for key, value in second.metadata.items():
+            if key not in merged or not merged[key]:
+                merged[key] = value
+
+        heading = str(
+            second.metadata.get("section_heading")
+            or first.metadata.get("section_heading")
+            or ""
+        ).strip()
+        if heading:
+            merged["section_heading"] = heading
+
+        p1 = first.metadata.get("page_number")
+        p2 = second.metadata.get("page_number")
+        if isinstance(p1, int) and isinstance(p2, int) and p1 != p2:
+            merged["page_number"] = p1
+            merged["page_start"] = min(p1, p2)
+            merged["page_end"] = max(p1, p2)
+
+        return merged
+
     def _consolidate_chunks(
         self,
         chunks: List[ChunkItem],
         start_index: int = 0,
         min_chunk_chars: int | None = None,
     ) -> List[ChunkItem]:
-        """Consolidate micro-chunks (< min_chunk_chars) forward or backward."""
+        """Consolidate micro-chunks (< min_chunk_chars) without crossing section or TOC boundaries."""
         if len(chunks) <= 1:
             if len(chunks) == 1:
                 chunks[0].chunk_index = start_index
@@ -167,36 +352,50 @@ class TextChunker:
         max_ceiling = int(self.chunk_size * 1.25)
         consolidated = list(chunks)
 
-        # 1. Forward consolidation for leading and intermediate micro-chunks
+        # 1. Forward consolidation (and backward fallback when blocked by next heading boundary)
         i = 0
         while i < len(consolidated) - 1:
             if consolidated[i].char_count < threshold:
-                combined_content = f"{consolidated[i].content}\n\n{consolidated[i + 1].content}"
-                if len(combined_content) <= max_ceiling:
-                    merged_meta = {**consolidated[i + 1].metadata, **consolidated[i].metadata}
-                    merged_chunk = self._create_chunk(
-                        index=0,
-                        content=combined_content,
-                        metadata=merged_meta,
-                    )
-                    consolidated[i + 1] = merged_chunk
-                    consolidated.pop(i)
-                    continue
+                next_chunk = consolidated[i + 1]
+                if self._can_merge_chunks(consolidated[i], next_chunk):
+                    combined_content = f"{consolidated[i].content}\n\n{next_chunk.content}"
+                    if len(combined_content) <= max_ceiling:
+                        merged_meta = self._merge_chunk_metadata(consolidated[i], next_chunk)
+                        consolidated[i + 1] = self._create_chunk(
+                            index=0,
+                            content=combined_content,
+                            metadata=merged_meta,
+                        )
+                        consolidated.pop(i)
+                        continue
+                if i > 0 and self._can_merge_chunks(consolidated[i - 1], consolidated[i]):
+                    prev_chunk = consolidated[i - 1]
+                    combined_prev = f"{prev_chunk.content}\n\n{consolidated[i].content}"
+                    if len(combined_prev) <= max_ceiling:
+                        merged_meta = self._merge_chunk_metadata(prev_chunk, consolidated[i])
+                        consolidated[i - 1] = self._create_chunk(
+                            index=0,
+                            content=combined_prev,
+                            metadata=merged_meta,
+                        )
+                        consolidated.pop(i)
+                        continue
             i += 1
 
         # 2. Backward consolidation for trailing micro-chunk
         if len(consolidated) > 1 and consolidated[-1].char_count < threshold:
             prev_chunk = consolidated[-2]
             last_chunk = consolidated[-1]
-            combined_content = f"{prev_chunk.content}\n\n{last_chunk.content}"
-            if len(combined_content) <= max_ceiling:
-                merged_meta = {**last_chunk.metadata, **prev_chunk.metadata}
-                consolidated[-2] = self._create_chunk(
-                    index=0,
-                    content=combined_content,
-                    metadata=merged_meta,
-                )
-                consolidated.pop()
+            if self._can_merge_chunks(prev_chunk, last_chunk):
+                combined_content = f"{prev_chunk.content}\n\n{last_chunk.content}"
+                if len(combined_content) <= max_ceiling:
+                    merged_meta = self._merge_chunk_metadata(prev_chunk, last_chunk)
+                    consolidated[-2] = self._create_chunk(
+                        index=0,
+                        content=combined_content,
+                        metadata=merged_meta,
+                    )
+                    consolidated.pop()
 
         # 3. Re-index sequentially from start_index
         for idx, chunk in enumerate(consolidated):
@@ -210,12 +409,11 @@ class TextChunker:
         content: str,
         metadata: dict[str, Any],
     ) -> ChunkItem:
-        word_count = len(content.split())
         return ChunkItem(
             chunk_index=index,
             content=content,
             char_count=len(content),
-            token_count=max(1, word_count) if content else 0,
+            token_count=estimate_tokens(content) if content else 0,
             metadata=dict(metadata),
         )
 
@@ -230,7 +428,7 @@ class TextChunker:
                 break
             if sep in text:
                 separator = sep
-                new_separators = separators[i + 1:]
+                new_separators = separators[i + 1 :]
                 break
 
         if separator:
@@ -242,7 +440,6 @@ class TextChunker:
         for s in splits:
             if not s:
                 continue
-            # Re-attach separator if not character-level
             piece = s + separator if separator else s
             if len(piece) <= self.chunk_size:
                 good_splits.append(piece)
@@ -250,7 +447,6 @@ class TextChunker:
                 if new_separators:
                     good_splits.extend(self._split_text(piece, new_separators))
                 else:
-                    # Hard slice if no more separators
                     step = max(1, self.chunk_size - self.chunk_overlap)
                     for j in range(0, len(piece), step):
                         good_splits.append(piece[j : j + self.chunk_size])
@@ -258,7 +454,7 @@ class TextChunker:
         return good_splits
 
     def _merge_splits(self, splits: list[str]) -> list[str]:
-        """Merge split tokens into chunks of chunk_size with overlap."""
+        """Merge split tokens into chunks bounded strictly by chunk_size with overlap."""
         docs: list[str] = []
         current_doc: list[str] = []
         total = 0
@@ -271,8 +467,10 @@ class TextChunker:
                     if doc:
                         docs.append(doc)
 
-                    # Backtrack to satisfy chunk_overlap
-                    while total > self.chunk_overlap and current_doc:
+                    # Backtrack to satisfy chunk_overlap AND guarantee total + piece_len <= chunk_size
+                    while (
+                        total > self.chunk_overlap or total + piece_len > self.chunk_size
+                    ) and current_doc:
                         removed = current_doc.pop(0)
                         total -= len(removed)
 

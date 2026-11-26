@@ -294,3 +294,59 @@ class TestVectorSearchAPI:
         assert await service.similarity_search(db_session, ws.id, "   \n\t  ") == []
         assert await service.similarity_search(db_session, ws.id, "embedding", top_k=0) == []
         assert await service.similarity_search(db_session, ws.id, "embedding", top_k=5) == []
+
+    async def test_postgres_hnsw_overfetch_and_selective_workspace_exact_fallback(
+        self,
+    ) -> None:
+        """On PostgreSQL, small workspaces starved by global HNSW fall back to exact workspace scan."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        ws_id = uuid.uuid4()
+        doc_id = uuid.uuid4()
+        chunk_id = uuid.uuid4()
+
+        mock_bind = MagicMock()
+        mock_bind.dialect.name = "postgresql"
+
+        # 1) HNSW query returns empty (starved by other tenants), 2) ws_count = 3, 3) exact scan returns 1 row
+        hnsw_result = MagicMock()
+        hnsw_result.all.return_value = []
+
+        count_result = MagicMock()
+        count_result.scalar_one.return_value = 3
+
+        exact_row = SimpleNamespace(
+            chunk_id=chunk_id,
+            document_id=doc_id,
+            document_name="small_tenant.pdf",
+            content="Relevant small workspace chunk",
+            similarity_score=0.89,
+            chunk_index=1,
+            metadata_json={"page_number": 2},
+        )
+        exact_result = MagicMock()
+        exact_result.all.return_value = [exact_row]
+
+        mock_session = AsyncMock(spec=AsyncSession)
+        mock_session.get.return_value = Workspace(id=ws_id, name="Small Tenant WS")
+        mock_session.get_bind.return_value = mock_bind
+        mock_session.execute = AsyncMock(side_effect=[hnsw_result, count_result, exact_result])
+
+        service = VectorSearchService()
+        results = await service.similarity_search(
+            mock_session, ws_id, "Relevant query", top_k=5, score_threshold=0.1
+        )
+
+        assert len(results) == 1
+        assert results[0].chunk_id == chunk_id
+        assert results[0].document_name == "small_tenant.pdf"
+        assert results[0].similarity_score == pytest.approx(0.89)
+        assert mock_session.execute.await_count == 3
+        from sqlalchemy.dialects import postgresql
+
+        first_compiled = mock_session.execute.await_args_list[0].args[0].compile(
+            dialect=postgresql.dialect()
+        )
+        assert "limit" in str(first_compiled).lower()
+        assert 50 in first_compiled.params.values()

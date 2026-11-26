@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,9 +26,10 @@ pytestmark = pytest.mark.anyio
 async def _seed_workspace_with_chunks(
     db_session: AsyncSession,
     texts: list[tuple[str, str]],
+    owner_id: uuid.UUID | None = None,
 ) -> tuple[Workspace, list[DocumentChunk]]:
     """Persist a workspace, indexed documents, and chunks without external API calls."""
-    ws = Workspace(name="Hybrid Test WS")
+    ws = Workspace(name="Hybrid Test WS", owner_id=owner_id)
     db_session.add(ws)
     await db_session.flush()
 
@@ -438,11 +440,12 @@ class TestHybridSearchAPIEndpoint:
             assert data["total_results"] == 0
 
     async def test_stopwords_only_query_and_chunks_return_empty_without_errors(
-        self, async_client: AsyncClient, db_session: AsyncSession
+        self, async_client: AsyncClient, db_session: AsyncSession, test_user: Any
     ) -> None:
         ws, _ = await _seed_workspace_with_chunks(
             db_session,
             [("stopwords_only.txt", "the and or is in on of to !@# ???")],
+            owner_id=test_user.id,
         )
 
         for query in ("the and or", "!!! ??? ---", "is it on the"):
@@ -457,9 +460,9 @@ class TestHybridSearchAPIEndpoint:
                 assert data["total_results"] == 0
 
     async def test_null_embeddings_handled_gracefully_across_modes(
-        self, async_client: AsyncClient, db_session: AsyncSession
+        self, async_client: AsyncClient, db_session: AsyncSession, test_user: Any
     ) -> None:
-        ws = Workspace(name="Null Embedding WS")
+        ws = Workspace(name="Null Embedding WS", owner_id=test_user.id)
         db_session.add(ws)
         await db_session.flush()
 

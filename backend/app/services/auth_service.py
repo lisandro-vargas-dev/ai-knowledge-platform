@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -40,17 +42,18 @@ async def register_user(
             detail="A user with this email already exists.",
         )
 
+    hashed_pw = await asyncio.to_thread(hash_password, password)
     user = User(
         email=normalized_email,
-        hashed_password=hash_password(password),
+        hashed_password=hashed_pw,
         role="user",
         is_active=True,
     )
     session.add(user)
     try:
-        await session.flush()
+        async with session.begin_nested():
+            await session.flush()
     except IntegrityError as exc:
-        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists.",
@@ -69,14 +72,15 @@ async def authenticate_user(
     normalized_email = email.strip().lower()
     user = await get_user_by_email(session, normalized_email)
     if user is None:
-        verify_password(password, _DUMMY_HASH)
+        await asyncio.to_thread(verify_password, password, _DUMMY_HASH)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not verify_password(password, user.hashed_password):
+    is_valid = await asyncio.to_thread(verify_password, password, user.hashed_password)
+    if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",

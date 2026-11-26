@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from typing import Any, Literal
@@ -227,7 +228,8 @@ class HybridSearchService:
 
         if resolved_mode == "lexical":
             t_lexical_start = time.perf_counter()
-            lexical_ranked = self.lexical_search_service.rank_chunks(
+            lexical_ranked = await asyncio.to_thread(
+                self.lexical_search_service.rank_chunks,
                 query=query,
                 chunks=chunks,
                 top_k=top_k,
@@ -294,7 +296,8 @@ class HybridSearchService:
         ]
 
         t_lexical_start = time.perf_counter()
-        lexical_tuples = self.lexical_search_service.rank_chunks(
+        lexical_tuples = await asyncio.to_thread(
+            self.lexical_search_service.rank_chunks,
             query=query,
             chunks=chunks,
             top_k=candidate_k,

@@ -96,7 +96,7 @@ async def get_conversation(
 ) -> ConversationDetailRead:
     """Retrieve conversation metadata along with ordered chat messages."""
     conversation = await get_authorized_conversation(
-        conversation_id, session, current_user
+        conversation_id, session, current_user, include_messages=True
     )
     return ConversationDetailRead.model_validate(conversation)
 
@@ -115,7 +115,7 @@ async def update_conversation(
 ) -> ConversationRead:
     """Update a conversation's title."""
     conversation = await get_authorized_conversation(
-        conversation_id, session, current_user
+        conversation_id, session, current_user, require_write=True
     )
     if payload.title is not None:
         conversation = await conversation_service.update_conversation_title(
@@ -137,7 +137,9 @@ async def delete_conversation(
     current_user: User = Depends(get_current_active_user),
 ) -> None:
     """Delete a conversation and cascade-delete all of its messages."""
-    await get_authorized_conversation(conversation_id, session, current_user)
+    await get_authorized_conversation(
+        conversation_id, session, current_user, require_write=True
+    )
     await conversation_service.delete_conversation(
         db=session,
         conversation_id=conversation_id,

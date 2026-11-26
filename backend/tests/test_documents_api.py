@@ -291,6 +291,114 @@ class TestDocumentUploadAndIngestion:
         assert remaining_docs == 0
         assert remaining_chunks == 0
 
+    async def test_upload_duplicate_hash_returns_409_and_supports_on_duplicate_replace(
+        self,
+        async_client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ws1 = (await async_client.post("/workspaces", json={"name": "Dedup WS 1"})).json()["id"]
+        ws2 = (await async_client.post("/workspaces", json={"name": "Dedup WS 2"})).json()["id"]
+
+        payload = b"Unique document content for SHA-256 deduplication test."
+        first_res = await async_client.post(
+            f"/workspaces/{ws1}/documents/upload",
+            files={"file": ("original.txt", payload, "text/plain")},
+        )
+        assert first_res.status_code == 201
+        first_doc = first_res.json()
+        assert first_doc["content_hash"]
+
+        # Duplicate content in same workspace returns 409 Conflict with existing metadata
+        dup_res = await async_client.post(
+            f"/workspaces/{ws1}/documents/upload",
+            files={"file": ("renamed_copy.txt", payload, "text/plain")},
+        )
+        assert dup_res.status_code == 409
+        dup_detail = dup_res.json()["detail"]
+        assert dup_detail["existing_document_id"] == first_doc["id"]
+        assert dup_detail["filename"] == "original.txt"
+
+        # Same content in a different workspace is permitted
+        other_ws_res = await async_client.post(
+            f"/workspaces/{ws2}/documents/upload",
+            files={"file": ("copy_in_ws2.txt", payload, "text/plain")},
+        )
+        assert other_ws_res.status_code == 201
+
+        # If on_duplicate=replace fails during embedding, original doc stays intact
+        async def _failing_embed(self: EmbeddingService, texts: list[str], *, model: str | None = None):
+            raise LLMTimeoutError("Transient embed failure")
+
+        orig_embed = EmbeddingService.generate_embeddings
+        monkeypatch.setattr(EmbeddingService, "generate_embeddings", _failing_embed)
+        failed_replace = await async_client.post(
+            f"/workspaces/{ws1}/documents/upload?on_duplicate=replace",
+            files={"file": ("reindexed.txt", payload, "text/plain")},
+        )
+        assert failed_replace.status_code == 502
+        still_present = await async_client.get(f"/workspaces/{ws1}/documents/{first_doc['id']}")
+        assert still_present.status_code == 200
+
+        # Succeeding on_duplicate=replace atomically replaces prior document and chunks
+        monkeypatch.setattr(EmbeddingService, "generate_embeddings", orig_embed)
+        replace_res = await async_client.post(
+            f"/workspaces/{ws1}/documents/upload?on_duplicate=replace",
+            files={"file": ("reindexed.txt", payload, "text/plain")},
+        )
+        assert replace_res.status_code == 201
+        replaced_doc = replace_res.json()
+        assert replaced_doc["id"] != first_doc["id"]
+        assert replaced_doc["filename"] == "reindexed.txt"
+
+        old_lookup = await async_client.get(f"/workspaces/{ws1}/documents/{first_doc['id']}")
+        assert old_lookup.status_code == 404
+        ws1_docs = (await async_client.get(f"/workspaces/{ws1}/documents")).json()["items"]
+        assert len(ws1_docs) == 1
+
+    async def test_upload_sanitizes_filename_and_validates_length_and_pdf_magic_bytes(
+        self, async_client: AsyncClient
+    ) -> None:
+        ws_id = (await async_client.post("/workspaces", json={"name": "Sanitize WS"})).json()["id"]
+
+        # Path traversal is stripped to safe basename
+        trav_res = await async_client.post(
+            f"/workspaces/{ws_id}/documents/upload",
+            files={"file": ("../../etc/passwd_notes.txt", b"Safe content inside text file.", "text/plain")},
+        )
+        assert trav_res.status_code == 201
+        assert trav_res.json()["filename"] == "passwd_notes.txt"
+
+        # Filename exceeding 255 characters rejected with 422
+        too_long = ("a" * 255) + ".txt"
+        long_res = await async_client.post(
+            f"/workspaces/{ws_id}/documents/upload",
+            files={"file": (too_long, b"Valid text.", "text/plain")},
+        )
+        assert long_res.status_code == 422
+        assert "maximum length" in long_res.json()["detail"].lower()
+
+        # Non-PDF bytes uploaded with .pdf extension rejected with 422 before PDF parser
+        fake_pdf_res = await async_client.post(
+            f"/workspaces/{ws_id}/documents/upload",
+            files={"file": ("fake.pdf", b"This is plain text pretending to be PDF", "application/pdf")},
+        )
+        assert fake_pdf_res.status_code == 422
+        assert "%pdf-" in fake_pdf_res.json()["detail"].lower()
+
+        # Image-only 0-text PDF rejected with clear 422
+        import pypdf
+        writer = pypdf.PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        buf = io.BytesIO()
+        writer.write(buf)
+        scanned_res = await async_client.post(
+            f"/workspaces/{ws_id}/documents/upload",
+            files={"file": ("scanned.pdf", buf.getvalue(), "application/pdf")},
+        )
+        assert scanned_res.status_code == 422
+        assert "scanned or image-only" in scanned_res.json()["detail"].lower()
+
 
 class TestDocumentRetrievalAndChunks:
     """Tests for document listing, details, and chunks endpoints."""

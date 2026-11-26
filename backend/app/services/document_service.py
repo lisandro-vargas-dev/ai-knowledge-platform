@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import uuid
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -21,7 +23,12 @@ from app.services.metadata_extractor_service import (
     MetadataExtractorService,
     build_ficha_text,
 )
-from app.services.text_chunker import ChunkItem, TextChunker
+from app.services.text_chunker import (
+    ChunkItem,
+    TextChunker,
+    estimate_tokens,
+    extract_document_headings,
+)
 from app.services.text_extractor import (
     CorruptedDocumentError,
     EmptyDocumentError,
@@ -47,19 +54,26 @@ class DocumentService:
         self.embedding_service = embedding_service or EmbeddingService()
         self.metadata_extractor = metadata_extractor or MetadataExtractorService()
 
+    @staticmethod
+    def compute_content_hash(content: bytes) -> str:
+        """Compute deterministic SHA-256 hex digest of raw uploaded document bytes."""
+        return hashlib.sha256(content).hexdigest()
+
     def _extract_and_chunk(
         self,
         filename: str,
         content: bytes,
-    ) -> Tuple[str, List[ChunkItem], str, dict[str, Any]]:
-        """Validate file type, extract readable text, and split into chunks.
+    ) -> Tuple[str, List[ChunkItem], str, dict[str, Any], List[str]]:
+        """Validate file type, extract readable text in one pass, and split into chunks.
 
-        Returns (file_type, chunks, full_text, native_metadata).
+        Returns (file_type, chunks, full_text, native_metadata, structural_headings).
         """
         try:
-            file_type = self.extractor.get_file_type(filename)
-            sections = self.extractor.extract(filename, content)
+            file_type, sections, native_metadata = self.extractor.extract_document_data(
+                filename, content
+            )
             chunks = self.chunker.chunk_sections(sections)
+            structural_headings = extract_document_headings(sections)
         except UnsupportedFileTypeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -87,24 +101,8 @@ class DocumentService:
                 detail="Document contains no extractable text.",
             )
 
-        # Collect full text and native metadata for metadata extraction
         full_text = "\n\n".join(s.content for s in sections)
-        native_metadata: dict[str, Any] = {}
-        if file_type == "pdf":
-            try:
-                import io
-                import pypdf
-                reader = pypdf.PdfReader(io.BytesIO(content))
-                pdf_info = reader.metadata
-                if pdf_info:
-                    if getattr(pdf_info, "title", None):
-                        native_metadata["title"] = pdf_info.title
-                    if getattr(pdf_info, "author", None):
-                        native_metadata["author"] = pdf_info.author
-            except Exception:
-                pass
-
-        return file_type, chunks, full_text, native_metadata
+        return file_type, chunks, full_text, native_metadata, structural_headings
 
     @staticmethod
     def _build_enriched_text(
@@ -112,13 +110,7 @@ class DocumentService:
         metadata: DocumentMetadata,
         chunk: ChunkItem,
     ) -> str:
-        """Build contextually enriched text for embedding and lexical indexing.
-
-        Prepends document-level context (filename, title, author) and
-        section heading to the chunk content. This enriched text is used
-        only for embedding generation and search indexing — the stored
-        DocumentChunk.content remains clean.
-        """
+        """Build contextually enriched text for embedding and lexical indexing."""
         parts = [f"Documento: {filename}"]
         if metadata.title:
             parts.append(f"Título: {metadata.title}")
@@ -134,12 +126,11 @@ class DocumentService:
     def _make_ficha_chunk(filename: str, metadata: DocumentMetadata) -> ChunkItem:
         """Create a ChunkItem for Chunk #0 (Ficha del Documento)."""
         ficha_text = build_ficha_text(filename, metadata)
-        word_count = len(ficha_text.split())
         return ChunkItem(
             chunk_index=0,
             content=ficha_text,
             char_count=len(ficha_text),
-            token_count=max(1, word_count),
+            token_count=max(1, estimate_tokens(ficha_text)),
             metadata={
                 "chunk_type": "ficha",
                 "filename": filename,
@@ -149,6 +140,7 @@ class DocumentService:
                 "document_type": metadata.document_type,
                 "date_or_location": metadata.date_or_location,
                 "summary": metadata.summary,
+                "table_of_contents": list(metadata.table_of_contents),
             },
         )
 
@@ -159,14 +151,49 @@ class DocumentService:
             chunk.chunk_index += offset
         return chunks
 
+    @staticmethod
+    async def _find_existing_by_hash(
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        content_hash: str,
+    ) -> Optional[Document]:
+        """Find an existing non-failed document in the workspace matching content_hash."""
+        stmt = (
+            select(Document)
+            .where(
+                Document.workspace_id == workspace_id,
+                Document.content_hash == content_hash,
+                Document.status != "failed",
+            )
+            .order_by(Document.created_at.desc())
+            .limit(1)
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    def _raise_duplicate_conflict(existing: Document) -> None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": (
+                    f"Document '{existing.filename}' with identical content already exists "
+                    "in this workspace."
+                ),
+                "existing_document_id": str(existing.id),
+                "filename": existing.filename,
+            },
+        )
+
     async def ingest_document(
         self,
         workspace_id: uuid.UUID,
         filename: str,
         content: bytes,
         session: AsyncSession,
+        *,
+        on_duplicate: Literal["reject", "replace"] = "reject",
     ) -> Document:
-        """Process an uploaded document: extract text, chunk it, and persist."""
+        """Process an uploaded document: deduplicate, extract text, chunk, embed, and persist."""
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -174,11 +201,22 @@ class DocumentService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        file_type, chunks, full_text, native_metadata = self._extract_and_chunk(filename, content)
+        content_hash = self.compute_content_hash(content)
+        existing_doc = await self._find_existing_by_hash(
+            session, workspace_id, content_hash
+        )
+        if existing_doc is not None and on_duplicate == "reject":
+            self._raise_duplicate_conflict(existing_doc)
 
-        # Extract metadata and build Chunk #0 (Ficha del Documento)
+        file_type, chunks, full_text, native_metadata, structural_headings = (
+            await asyncio.to_thread(self._extract_and_chunk, filename, content)
+        )
+
         metadata = await self.metadata_extractor.extract(
-            filename, full_text, native_metadata,
+            filename,
+            full_text,
+            native_metadata,
+            structural_headings=structural_headings,
         )
         ficha_chunk = self._make_ficha_chunk(filename, metadata)
         self._shift_chunks(chunks, offset=1)
@@ -190,21 +228,26 @@ class DocumentService:
                 chunk.metadata["authors"] = metadata.authors
         all_chunks = [ficha_chunk] + chunks
 
-        # Create document record only after text extraction & chunking succeed
-        document = Document(
-            workspace_id=workspace_id,
-            filename=filename,
-            file_type=file_type,
-            status="processing",
-        )
-        session.add(document)
-        await session.flush()
-        await session.refresh(document)
-
         texts_to_embed = [
-            self._build_enriched_text(document.filename, metadata, item)
+            self._build_enriched_text(filename, metadata, item)
             for item in all_chunks
         ]
+
+        # When creating a new document (not replacing), record the processing row before embedding
+        # so transient embedding failures are surfaced as a 'failed' document record.
+        document: Optional[Document] = None
+        if existing_doc is None:
+            document = Document(
+                workspace_id=workspace_id,
+                filename=filename,
+                file_type=file_type,
+                content_hash=None,
+                status="processing",
+            )
+            session.add(document)
+            await session.flush()
+            await session.refresh(document)
+
         try:
             embeddings = await self.embedding_service.generate_embeddings(texts_to_embed)
         except Exception as exc:
@@ -213,13 +256,36 @@ class DocumentService:
                 filename,
                 exc,
             )
-            document.status = "failed"
-            document.error_message = f"Failed to generate embeddings: {exc}"
-            await session.commit()
+            if document is not None:
+                document.status = "failed"
+                document.error_message = f"Failed to generate embeddings: {exc}"
+                await session.commit()
+            elif session.in_transaction():
+                await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Document chunk embedding generation failed: {exc}",
             ) from exc
+
+        if existing_doc is not None:
+            # Atomic replacement only after extraction and embeddings succeed
+            await session.delete(existing_doc)
+            await session.flush()
+            document = Document(
+                workspace_id=workspace_id,
+                filename=filename,
+                file_type=file_type,
+                content_hash=content_hash,
+                status="indexed",
+                error_message=None,
+            )
+            session.add(document)
+            await session.flush()
+        else:
+            assert document is not None
+            document.content_hash = content_hash
+            document.status = "indexed"
+            document.error_message = None
 
         chunk_models = [
             DocumentChunk(
@@ -227,15 +293,13 @@ class DocumentService:
                 chunk_index=item.chunk_index,
                 content=item.content,
                 char_count=item.char_count or len(item.content),
-                token_count=item.token_count or (max(1, len(item.content.split())) if item.content else 0),
+                token_count=item.token_count or max(1, estimate_tokens(item.content)),
                 metadata_json=item.metadata,
                 embedding=embeddings[i] if i < len(embeddings) else None,
             )
             for i, item in enumerate(all_chunks)
         ]
         session.add_all(chunk_models)
-        document.status = "indexed"
-        document.error_message = None
 
         await session.flush()
         await session.refresh(document)
@@ -246,8 +310,10 @@ class DocumentService:
         workspace_id: uuid.UUID,
         files: List[Tuple[str, bytes]],
         session: AsyncSession,
+        *,
+        on_duplicate: Literal["reject", "replace"] = "reject",
     ) -> List[Tuple[Document, int, int]]:
-        """Atomically validate, extract, embed, and persist multiple uploaded documents."""
+        """Atomically validate, deduplicate, extract, embed, and persist multiple documents."""
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -255,19 +321,104 @@ class DocumentService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        # Phase 1: Validate, extract, and chunk every file before DB writes or LLM calls
-        prepared: List[Tuple[str, str, int, List[ChunkItem], str, dict[str, Any]]] = []
+        # Phase 1: Deduplicate, extract, and chunk every file before DB writes or LLM calls
+        prepared: List[
+            Tuple[
+                str,
+                str,
+                str,
+                int,
+                List[ChunkItem],
+                str,
+                dict[str, Any],
+                List[str],
+                Optional[Document],
+            ]
+        ] = []
+        seen_batch_hashes: dict[str, str] = {}
+
         for filename, content in files:
-            file_type, chunks, full_text, native_metadata = self._extract_and_chunk(filename, content)
-            prepared.append((filename, file_type, len(content), chunks, full_text, native_metadata))
+            content_hash = self.compute_content_hash(content)
+            if content_hash in seen_batch_hashes:
+                if on_duplicate == "reject":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "message": (
+                                f"Duplicate file '{filename}' matches '{seen_batch_hashes[content_hash]}' "
+                                "within the same upload batch."
+                            ),
+                            "existing_document_id": None,
+                            "filename": seen_batch_hashes[content_hash],
+                        },
+                    )
+            else:
+                seen_batch_hashes[content_hash] = filename
+
+            existing_doc = await self._find_existing_by_hash(
+                session, workspace_id, content_hash
+            )
+            if existing_doc is not None and on_duplicate == "reject":
+                self._raise_duplicate_conflict(existing_doc)
+
+            file_type, chunks, full_text, native_metadata, structural_headings = (
+                await asyncio.to_thread(self._extract_and_chunk, filename, content)
+            )
+            prepared.append(
+                (
+                    filename,
+                    file_type,
+                    content_hash,
+                    len(content),
+                    chunks,
+                    full_text,
+                    native_metadata,
+                    structural_headings,
+                    existing_doc,
+                )
+            )
+
+        # If on_duplicate='replace' and identical files appeared in the same batch, keep last occurrence
+        if on_duplicate == "replace":
+            deduped: list[Any] = []
+            seen_final: set[str] = set()
+            for entry in reversed(prepared):
+                chash = entry[2]
+                if chash in seen_final:
+                    continue
+                seen_final.add(chash)
+                deduped.append(entry)
+            deduped.reverse()
+            prepared = deduped
 
         # Phase 2: Extract metadata, build ficha chunks, generate embeddings
         embedded_batches: List[
-            Tuple[str, str, int, List[ChunkItem], List[List[float]], DocumentMetadata]
+            Tuple[
+                str,
+                str,
+                str,
+                int,
+                List[ChunkItem],
+                List[List[float]],
+                Optional[Document],
+            ]
         ] = []
-        for filename, file_type, size_bytes, chunks, full_text, native_metadata in prepared:
+        for (
+            filename,
+            file_type,
+            content_hash,
+            size_bytes,
+            chunks,
+            full_text,
+            native_metadata,
+            structural_headings,
+            existing_doc,
+        ) in prepared:
             metadata = await self.metadata_extractor.extract(
-                filename, full_text, native_metadata,
+                filename,
+                full_text,
+                native_metadata,
+                structural_headings=structural_headings,
             )
             ficha_chunk = self._make_ficha_chunk(filename, metadata)
             self._shift_chunks(chunks, offset=1)
@@ -297,15 +448,40 @@ class DocumentService:
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Document chunk embedding generation failed for '{filename}': {exc}",
                 ) from exc
-            embedded_batches.append((filename, file_type, size_bytes, all_chunks, embeddings, metadata))
+            embedded_batches.append(
+                (
+                    filename,
+                    file_type,
+                    content_hash,
+                    size_bytes,
+                    all_chunks,
+                    embeddings,
+                    existing_doc,
+                )
+            )
 
         # Phase 3: Persist all documents and chunks atomically
         results: List[Tuple[Document, int, int]] = []
-        for filename, file_type, size_bytes, all_chunks, embeddings, metadata in embedded_batches:
+        deleted_ids: set[uuid.UUID] = set()
+        for (
+            filename,
+            file_type,
+            content_hash,
+            size_bytes,
+            all_chunks,
+            embeddings,
+            existing_doc,
+        ) in embedded_batches:
+            if existing_doc is not None and existing_doc.id not in deleted_ids:
+                deleted_ids.add(existing_doc.id)
+                await session.delete(existing_doc)
+                await session.flush()
+
             document = Document(
                 workspace_id=workspace_id,
                 filename=filename,
                 file_type=file_type,
+                content_hash=content_hash,
                 status="indexed",
                 error_message=None,
             )
@@ -318,7 +494,7 @@ class DocumentService:
                     chunk_index=item.chunk_index,
                     content=item.content,
                     char_count=item.char_count or len(item.content),
-                    token_count=item.token_count or (max(1, len(item.content.split())) if item.content else 0),
+                    token_count=item.token_count or max(1, estimate_tokens(item.content)),
                     metadata_json=item.metadata,
                     embedding=embeddings[i] if i < len(embeddings) else None,
                 )
@@ -331,22 +507,6 @@ class DocumentService:
 
         return results
 
-    async def list_documents(
-        self,
-        workspace_id: uuid.UUID,
-        session: AsyncSession,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Tuple[List[Document], int]:
-        """List documents in a workspace with pagination."""
-        rows, total = await self.list_documents_with_stats(
-            workspace_id=workspace_id,
-            session=session,
-            limit=limit,
-            offset=offset,
-        )
-        return [doc for doc, _, _ in rows], total
-
     async def list_documents_with_stats(
         self,
         workspace_id: uuid.UUID,
@@ -354,7 +514,7 @@ class DocumentService:
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[Tuple[Document, int, int]], int]:
-        """List workspace documents along with calculated chunk counts and byte sizes."""
+        """List workspace documents along with workspace-scoped chunk counts and byte sizes."""
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
             raise HTTPException(
@@ -374,6 +534,8 @@ class DocumentService:
                 func.count(DocumentChunk.id).label("chunk_count"),
                 func.coalesce(func.sum(DocumentChunk.char_count), 0).label("file_size_bytes"),
             )
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(Document.workspace_id == workspace_id)
             .group_by(DocumentChunk.document_id)
             .subquery()
         )
@@ -422,12 +584,8 @@ class DocumentService:
                 detail=f"Document '{document_id}' not found in workspace '{workspace_id}'.",
             )
 
-        chunk_count_query = (
-            select(func.count(DocumentChunk.id))
-            .where(DocumentChunk.document_id == document_id)
-        )
-        chunk_count = (await session.execute(chunk_count_query)).scalar_one()
-        return document, int(chunk_count)
+        chunk_count, _ = await self.get_document_stats(document_id, session)
+        return document, chunk_count
 
     async def get_document_stats(
         self,
@@ -461,6 +619,30 @@ class DocumentService:
             .offset(offset)
         )
 
+    async def _fetch_paginated_chunks(
+        self,
+        session: AsyncSession,
+        document_id: uuid.UUID,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Tuple[DocumentChunk, bool]], int]:
+        """Execute shared paginated chunk count + row query without loading embeddings."""
+        count_stmt = select(func.count(DocumentChunk.id)).where(
+            DocumentChunk.document_id == document_id
+        )
+        total = int((await session.execute(count_stmt)).scalar_one())
+        stmt = self._build_document_chunks_stmt(
+            document_id=document_id,
+            limit=limit,
+            offset=offset,
+        )
+        rows = [
+            (chunk, bool(has_embedding))
+            for chunk, has_embedding in (await session.execute(stmt)).all()
+        ]
+        return rows, total
+
     async def get_workspace_document_chunks(
         self,
         workspace_id: uuid.UUID,
@@ -471,24 +653,10 @@ class DocumentService:
     ) -> Tuple[List[DocumentChunk], int]:
         """Retrieve paginated chunks for an ingested workspace document."""
         await self.get_document(workspace_id, document_id, session)
-
-        count_query = (
-            select(func.count(DocumentChunk.id))
-            .where(DocumentChunk.document_id == document_id)
+        rows, total = await self._fetch_paginated_chunks(
+            session, document_id, limit=limit, offset=offset
         )
-        total = (await session.execute(count_query)).scalar_one()
-
-        query = (
-            select(DocumentChunk)
-            .options(defer(DocumentChunk.embedding))
-            .where(DocumentChunk.document_id == document_id)
-            .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
-            .limit(limit)
-            .offset(offset)
-        )
-        result = await session.execute(query)
-        chunks = list(result.scalars().all())
-        return chunks, int(total)
+        return [chunk for chunk, _ in rows], total
 
     async def get_document_chunks(
         self,
@@ -508,25 +676,17 @@ class DocumentService:
                 detail=f"Document '{document_id}' not found.",
             )
 
-        count_stmt = select(func.count(DocumentChunk.id)).where(
-            DocumentChunk.document_id == document_id
+        rows, total_chunks = await self._fetch_paginated_chunks(
+            db, document_id, limit=limit, offset=offset
         )
-        total_chunks = int((await db.execute(count_stmt)).scalar_one())
-
-        stmt = self._build_document_chunks_stmt(
-            document_id=document_id,
-            limit=limit,
-            offset=offset,
-        )
-        rows = (await db.execute(stmt)).all()
-
         chunk_items = [
             DocumentChunkItemRead(
                 id=chunk.id,
                 chunk_index=chunk.chunk_index,
                 content=chunk.content,
                 character_count=chunk.char_count,
-                has_embedding=bool(has_embedding),
+                has_embedding=has_embedding,
+                metadata_json=chunk.metadata_json,
                 created_at=chunk.created_at,
             )
             for chunk, has_embedding in rows

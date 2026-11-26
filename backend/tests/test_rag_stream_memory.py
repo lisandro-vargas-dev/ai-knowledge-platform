@@ -168,11 +168,15 @@ class TestRAGStreamingMemory:
         async_client: AsyncClient,
         db_session: AsyncSession,
         captured_requests: list[Any],
+        test_user: Any,
     ) -> None:
         """With window_size=4, only the last 4 historical messages precede the new question."""
         workspace_id = await self._create_workspace_with_doc(async_client)
         conv = await conversation_service.create_conversation(
-            db_session, title="Window Test", workspace_id=uuid.UUID(workspace_id)
+            db_session,
+            title="Window Test",
+            workspace_id=uuid.UUID(workspace_id),
+            owner_id=test_user.id,
         )
         for idx in range(6):
             role = "user" if idx % 2 == 0 else "assistant"
@@ -591,6 +595,7 @@ class TestRAGStreamingMemory:
         db_session: AsyncSession,
         mock_streaming_chat: MagicMock,
         captured_requests: list[Any],
+        test_user: Any,
     ) -> None:
         """With a large message window, chat_memory_max_tokens still prevents prompt overflow."""
         tight_settings = Settings(
@@ -603,7 +608,10 @@ class TestRAGStreamingMemory:
 
         workspace_id = await self._create_workspace_with_doc(async_client)
         conv = await conversation_service.create_conversation(
-            db_session, title="Token Budget WS", workspace_id=uuid.UUID(workspace_id)
+            db_session,
+            title="Token Budget WS",
+            workspace_id=uuid.UUID(workspace_id),
+            owner_id=test_user.id,
         )
         # 4 messages of 180 chars (45 tokens each = 180 tokens total > 100 budget)
         await conversation_service.save_message(

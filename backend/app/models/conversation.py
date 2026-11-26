@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     JSON,
     String,
     Text,
@@ -29,6 +30,9 @@ class Conversation(Base):
     """Conversation thread container optionally scoped to a workspace."""
 
     __tablename__ = "conversations"
+    __table_args__ = (
+        Index("ix_conversations_workspace_updated_at", "workspace_id", "updated_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -91,6 +95,11 @@ class ChatMessage(Base):
         CheckConstraint(
             "role IN ('user', 'assistant', 'system')",
             name="ck_chat_messages_role",
+        ),
+        Index(
+            "ix_chat_messages_conversation_created_at",
+            "conversation_id",
+            "created_at",
         ),
     )
 

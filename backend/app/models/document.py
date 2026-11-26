@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -20,6 +20,10 @@ class Document(Base):
     """Document domain model representing an uploaded knowledge file."""
 
     __tablename__ = "documents"
+    __table_args__ = (
+        Index("ix_documents_workspace_content_hash", "workspace_id", "content_hash"),
+        Index("ix_documents_workspace_status", "workspace_id", "status"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -39,6 +43,12 @@ class Document(Base):
     file_type: Mapped[str] = mapped_column(
         String(50),
         nullable=False,
+    )
+    content_hash: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        index=True,
     )
     status: Mapped[str] = mapped_column(
         String(50),

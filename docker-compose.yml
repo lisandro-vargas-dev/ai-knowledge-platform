@@ -25,11 +25,23 @@ services:
         condition: service_healthy
     environment:
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/ai_knowledge
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-prod-insecure-secret-replace-in-env-file}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>=32 chars) in .env before starting production stack}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-mock-key}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-3-small}
+      - EMBEDDING_DIMENSIONS=${EMBEDDING_DIMENSIONS:-1536}
+      - EMBEDDING_SEND_DIMENSIONS=${EMBEDDING_SEND_DIMENSIONS:-true}
+      - EMBEDDING_BATCH_SIZE=${EMBEDDING_BATCH_SIZE:-32}
+      - ALLOW_LEGACY_UNOWNED_ACCESS=${ALLOW_LEGACY_UNOWNED_ACCESS:-false}
       - ENVIRONMENT=production
       - CORS_ORIGINS=["http://localhost", "http://localhost:3000", "http://localhost:80"]
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     ports:
       - "8000:8000"
     networks:
@@ -40,7 +52,7 @@ services:
     build: ./frontend
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "3000:80"
     networks:

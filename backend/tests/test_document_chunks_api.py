@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.user import User
 from app.models.workspace import Workspace
 from app.routers.documents import MAX_UPLOAD_SIZE_BYTES
 from app.services.document_service import DocumentService
@@ -22,9 +23,9 @@ class TestDocumentChunkInspectionAPI:
     """Tests for GET /documents/{document_id}/chunks and metadata projection."""
 
     async def test_get_document_chunks_returns_paginated_chunks_without_embedding(
-        self, async_client: AsyncClient, db_session: AsyncSession
+        self, async_client: AsyncClient, db_session: AsyncSession, test_user: User
     ) -> None:
-        ws = Workspace(name="Chunk Inspector WS")
+        ws = Workspace(name="Chunk Inspector WS", owner_id=test_user.id)
         db_session.add(ws)
         await db_session.flush()
 

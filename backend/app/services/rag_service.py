@@ -37,6 +37,7 @@ from app.schemas.rag import (
 )
 from app.services import conversation_service
 from app.services.hybrid_search_service import ALLOWED_SEARCH_MODES, HybridSearchService
+from app.services.text_chunker import estimate_tokens
 from app.services.vector_search_service import SearchResult, VectorSearchService
 
 logger = logging.getLogger(__name__)
@@ -45,13 +46,6 @@ logger = logging.getLogger(__name__)
 def _format_sse_event(event: str, data: dict[str, Any]) -> str:
     """Serialize a named Server-Sent Event frame."""
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
-
-
-def estimate_tokens(text: str) -> int:
-    """Estimate token count conservatively using ~4 characters per token."""
-    if not text:
-        return 0
-    return (len(text) + 3) // 4
 
 
 def _resolve_session_factory(
@@ -459,7 +453,7 @@ class RAGService:
         history: list[dict[str, str]] = []
         conversation = None
         if request.conversation_id is not None:
-            conversation = await conversation_service.get_conversation(
+            conversation = await conversation_service.get_conversation_record(
                 db=session,
                 conversation_id=request.conversation_id,
             )
@@ -577,7 +571,7 @@ class RAGService:
         t_pipeline_start = time.perf_counter()
         history: list[dict[str, str]] | None = None
         if request.conversation_id is not None:
-            conversation = await conversation_service.get_conversation(
+            conversation = await conversation_service.get_conversation_record(
                 db=session,
                 conversation_id=request.conversation_id,
             )

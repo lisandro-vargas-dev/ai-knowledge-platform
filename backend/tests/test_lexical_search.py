@@ -36,6 +36,19 @@ class TestLexicalTokenization:
         assert service.tokenize("   \n\t  ") == []
         assert service.tokenize("... --- !!! ???") == []
         assert service.tokenize("The and or is in on of to") == []
+        assert service.tokenize("El la de que en los las por para con") == []
+
+    def test_tokenize_folds_spanish_diacritics_and_sanitizes_fts_queries(self) -> None:
+        service = LexicalSearchService()
+        assert service.tokenize("Jorge López y la Fábrica Educativa") == [
+            "jorge",
+            "lopez",
+            "fabrica",
+            "educativa",
+        ]
+        assert service.sanitize_fts_query('¿Qué dijo "López" sobre (Fábrica)* - 2024?') == (
+            "dijo lopez fabrica 2024"
+        )
 
 
 class TestBM25Ranking:
@@ -159,3 +172,14 @@ class TestBM25Ranking:
         expected_order = [c_first.id, c_second.id, c_same_idx_low.id, c_same_idx_high.id]
         assert [c.id for c, _ in forward] == expected_order
         assert [c.id for c, _ in reversed_input] == expected_order
+
+    def test_accent_folded_spanish_query_matches_accented_chunk(self) -> None:
+        service = LexicalSearchService()
+        c_accent = _make_chunk(
+            "Jorge López fundó la Fábrica Educativa en Cochabamba.", chunk_index=0
+        )
+        c_other = _make_chunk("Receta tradicional de cocina italiana.", chunk_index=1)
+
+        results = service.rank_chunks("Que fundo Lopez en la fabrica?", [c_other, c_accent], top_k=5)
+        assert len(results) == 1
+        assert results[0][0].id == c_accent.id

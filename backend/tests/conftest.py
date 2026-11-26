@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Generator
 
 if sys.platform == "win32":
     def _loopback_socketpair_permitted() -> bool:
@@ -86,6 +86,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import StaticPool
 
+from app.config import get_settings
 from app.core.security import hash_password
 from app.db.base import Base
 from app.db.session import get_db_session
@@ -111,6 +112,22 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture(autouse=True)
+def isolate_env_for_tests(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> Generator[None, None, None]:
+    """Isolate tests from developer .env keys and clear cached Settings."""
+    if "test_config" not in request.node.nodeid:
+        monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
+        monkeypatch.setenv("ALLOW_LEGACY_UNOWNED_ACCESS", "false")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Automatically mock embedding generation for integration tests not targeting EmbeddingService directly."""
     if "test_embedding_service" in request.node.nodeid:
@@ -119,6 +136,7 @@ def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, reques
     from app.services.embedding_service import EmbeddingService
     import hashlib
     import re
+    import unicodedata
     import numpy as np
 
     async def mock_generate_embeddings(
@@ -127,7 +145,12 @@ def mock_embeddings_in_integration_tests(monkeypatch: pytest.MonkeyPatch, reques
         dim = self._settings.embedding_dimensions
         results: list[list[float]] = []
         for text in texts:
-            words = re.findall(r"\w+", text.lower())
+            folded = "".join(
+                ch
+                for ch in unicodedata.normalize("NFKD", text)
+                if not unicodedata.combining(ch)
+            )
+            words = re.findall(r"\w+", folded.lower())
             arr = np.zeros(dim, dtype=float)
             for word in words:
                 h = int(hashlib.md5(word.encode("utf-8")).hexdigest(), 16)

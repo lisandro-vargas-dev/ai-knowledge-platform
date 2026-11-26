@@ -431,7 +431,7 @@ class TestWorkspaceDeletion:
 def test_alembic_migrations_match_models_without_drift(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic migrations 0001..0006 produce a schema matching SQLAlchemy models."""
+    """Verify Alembic migrations 0001..0007 match SQLAlchemy models and downgrade cleanly."""
     backend_dir = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "alembic_drift_check.db"
@@ -454,5 +454,9 @@ def test_alembic_migrations_match_models_without_drift(
                     assert diff == []
             finally:
                 engine.dispose()
+
+            # Verify clean downgrade from 0007 -> 0006 -> head
+            command.downgrade(cfg, "0006")
+            command.upgrade(cfg, "head")
         finally:
             get_settings.cache_clear()

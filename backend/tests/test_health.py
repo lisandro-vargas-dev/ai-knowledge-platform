@@ -47,6 +47,10 @@ async def test_health_endpoint_reports_pgvector_on_postgresql(
 ) -> None:
     """Verify GET /health inspects pg_extension for pgvector version on PostgreSQL."""
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        "test-production-jwt-secret-key-at-least-32-chars",
+    )
     get_settings.cache_clear()
 
     mock_bind = MagicMock()

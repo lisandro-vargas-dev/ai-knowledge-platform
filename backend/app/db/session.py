@@ -6,7 +6,7 @@ for injecting database sessions into route handlers.
 
 from __future__ import annotations
 
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 import anyio
 from sqlalchemy import event
@@ -28,12 +28,20 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         settings = get_settings()
+        is_sqlite = settings.database_url.startswith("sqlite")
+        engine_kwargs: dict[str, Any] = {
+            "echo": settings.debug,
+            "future": True,
+        }
+        if not is_sqlite:
+            engine_kwargs["pool_pre_ping"] = True
+            engine_kwargs["pool_recycle"] = 1800
+
         _engine = create_async_engine(
             settings.database_url,
-            echo=settings.debug,
-            future=True,
+            **engine_kwargs,
         )
-        if settings.database_url.startswith("sqlite"):
+        if is_sqlite:
             @event.listens_for(_engine.sync_engine, "connect")
             def _set_sqlite_pragma(dbapi_connection: object, _record: object) -> None:
                 cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]

@@ -48,6 +48,7 @@ from app.schemas import (
 from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
 from app.services.hybrid_search_service import HybridSearchService
+from app.services.metadata_extractor_service import MetadataExtractorService
 from app.services.rag_service import RAGService
 from app.services.vector_search_service import VectorSearchService
 
@@ -75,7 +76,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     client = OpenAIClient(settings)
     chat_service = ChatService(client)
     embedding_service = EmbeddingService(settings)
-    document_service = DocumentService(embedding_service=embedding_service)
+    metadata_extractor = MetadataExtractorService(settings=settings, llm_client=client)
+    document_service = DocumentService(
+        embedding_service=embedding_service,
+        metadata_extractor=metadata_extractor,
+    )
     search_service = VectorSearchService(embedding_service=embedding_service)
     hybrid_search_service = HybridSearchService(
         vector_search_service=search_service,
@@ -109,6 +114,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         set_search_service(None)
         set_hybrid_search_service(None)
         set_rag_service(None)
+        await metadata_extractor.close()
         await client.close()
         await embedding_service.close()
         await dispose_engine()
