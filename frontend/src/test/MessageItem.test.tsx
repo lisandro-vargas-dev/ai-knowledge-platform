@@ -287,3 +287,80 @@ describe('MessageItem Security & Citation Resilience', () => {
     expect(screen.queryByTestId('metrics-badge')).not.toBeInTheDocument();
   });
 });
+
+
+describe('MessageItem Rich Citation Pills & Deep Page Offset', () => {
+  it('renders Document Sheet, Section, Page, Expanded Window pills and calculates page offset for inline inspection', async () => {
+    vi.mocked(documentApi.fetchDocumentChunks).mockResolvedValueOnce({
+      document_id: 'doc-deep',
+      filename: 'manual.pdf',
+      total_chunks: 120,
+      limit: 50,
+      offset: 50,
+      chunks: [
+        {
+          id: 'chunk-62',
+          chunk_index: 62,
+          content: 'Page 2 target chunk text.',
+          character_count: 25,
+          has_embedding: true,
+          created_at: '2026-11-26T10:00:00Z',
+        },
+      ],
+    });
+
+    const msg: UIMessage = {
+      id: 'msg-rich-cit',
+      role: 'assistant',
+      content: 'Grounded details [Source 1] and [Source 2].',
+      createdAt: '2026-11-26T10:00:00Z',
+      sources: [
+        {
+          chunk_id: 'c-ficha',
+          document_id: 'doc-deep',
+          document_name: 'manual.pdf',
+          chunk_index: 0,
+          content: 'Author: Elena Vance.',
+          similarity_score: 1.0,
+          metadata_json: {
+            chunk_type: 'document_ficha',
+            injected_as_ficha: true,
+          },
+        },
+        {
+          chunk_id: 'c-62',
+          document_id: 'doc-deep',
+          document_name: 'manual.pdf',
+          chunk_index: 62,
+          content: 'Deep chunk text in chapter 4.',
+          similarity_score: 0.89,
+          metadata_json: {
+            section_heading: 'Capítulo 4 Operaciones',
+            page_number: 38,
+            neighbor_expanded: true,
+            expanded_chunk_range: [61, 63],
+          },
+        },
+      ],
+    };
+
+    render(<MessageItem message={msg} />);
+
+    expect(screen.getByTestId('source-ficha-badge')).toHaveTextContent('Document Sheet');
+    expect(screen.getByTestId('source-section-badge')).toHaveTextContent('Capítulo 4 Operaciones');
+    expect(screen.getByTestId('source-page-badge')).toHaveTextContent('Page 38');
+    expect(screen.getByTestId('source-window-badge')).toHaveTextContent('Window #61–#63');
+
+    const inspectButtons = screen.getAllByTestId('inspect-citation-button');
+    await userEvent.click(inspectButtons[1]);
+
+    await waitFor(() => {
+      expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith(
+        'doc-deep',
+        50,
+        50,
+        expect.any(AbortSignal),
+      );
+    });
+  });
+});

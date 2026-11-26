@@ -1,8 +1,6 @@
 import {
-  ApiError,
   type ApiFetchOptions,
-  apiFetch,
-  parseErrorResponse,
+  requestApiJson,
 } from '../api/client';
 import type {
   AuthResponse,
@@ -14,29 +12,7 @@ import type {
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
 async function authRequest<T>(path: string, options?: ApiFetchOptions): Promise<T> {
-  let response: Response;
-  try {
-    response = await apiFetch(`${API_BASE_URL}${path}`, options);
-  } catch (err) {
-    throw new ApiError(
-      0,
-      'Failed to connect to backend service',
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
-  }
-
-  if (!response.ok) {
-    let data: unknown;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
-    throw parseErrorResponse(response.status, data);
-  }
-
-  return (await response.json()) as T;
+  return requestApiJson<T>(`${API_BASE_URL}${path}`, options);
 }
 
 export async function login(credentials: LoginCredentials): Promise<AuthResponse> {

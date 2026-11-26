@@ -4,14 +4,13 @@ export interface DocumentItem {
   filename: string;
   file_type: string;
   content_type: string;
+  content_hash?: string | null;
   file_size_bytes: number;
   chunk_count: number;
   status: string;
   error_message?: string | null;
   created_at: string;
 }
-
-export type DocumentDetail = DocumentItem;
 
 export interface DocumentListResponse {
   items: DocumentItem[];
@@ -26,6 +25,7 @@ export interface DocumentChunkItem {
   content: string;
   character_count: number;
   has_embedding: boolean;
+  metadata_json?: Record<string, unknown> | null;
   created_at: string;
 }
 
@@ -51,4 +51,11 @@ export interface UploadProgressItem {
 export interface UploadProgressState {
   items: UploadProgressItem[];
   overallProgress: number;
+}
+
+export interface DuplicateConflictState {
+  files: File[];
+  existingDocumentId?: string;
+  existingFilename?: string;
+  message: string;
 }

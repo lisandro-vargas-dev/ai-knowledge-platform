@@ -1,4 +1,4 @@
-import { ApiError, apiFetch, parseErrorResponse } from '../api/client';
+import { requestApiJson } from '../api/client';
 import type {
   DocumentChunksResponse,
   DocumentItem,
@@ -7,44 +7,8 @@ import type {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
-function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
-  if (signal?.aborted) {
-    return true;
-  }
-  return err instanceof DOMException && err.name === 'AbortError';
-}
-
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  let response: Response;
-  try {
-    response = await apiFetch(`${API_BASE_URL}${path}`, init);
-  } catch (err) {
-    if (isAbortError(err, init?.signal)) {
-      throw err;
-    }
-    throw new ApiError(
-      0,
-      'Failed to connect to backend service',
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
-  }
-
-  if (!response.ok) {
-    let data: unknown;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
-    throw parseErrorResponse(response.status, data);
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  return (await response.json()) as T;
+export interface UploadDocumentsOptions {
+  onDuplicate?: 'reject' | 'replace';
 }
 
 export async function fetchWorkspaceDocuments(
@@ -57,8 +21,8 @@ export async function fetchWorkspaceDocuments(
     limit: String(limit),
     offset: String(offset),
   });
-  const payload = await requestJson<DocumentListResponse | DocumentItem[]>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/documents?${params.toString()}`,
+  const payload = await requestApiJson<DocumentListResponse | DocumentItem[]>(
+    `${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/documents?${params.toString()}`,
     signal ? { signal } : undefined,
   );
   if (Array.isArray(payload)) {
@@ -71,6 +35,7 @@ export async function uploadDocuments(
   workspaceId: string,
   files: File[],
   signal?: AbortSignal,
+  options?: UploadDocumentsOptions,
 ): Promise<DocumentItem[]> {
   const formData = new FormData();
   for (const file of files) {
@@ -85,8 +50,9 @@ export async function uploadDocuments(
     init.signal = signal;
   }
 
-  const payload = await requestJson<DocumentItem | DocumentItem[]>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/documents/upload`,
+  const query = options?.onDuplicate === 'replace' ? '?on_duplicate=replace' : '';
+  const payload = await requestApiJson<DocumentItem | DocumentItem[]>(
+    `${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/documents/upload${query}`,
     init,
   );
   return Array.isArray(payload) ? payload : [payload];
@@ -104,8 +70,8 @@ export async function deleteDocument(
     init.signal = signal;
   }
 
-  await requestJson<void>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`,
+  await requestApiJson<void>(
+    `${API_BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`,
     init,
   );
 }
@@ -120,11 +86,8 @@ export async function fetchDocumentChunks(
     limit: String(limit),
     offset: String(offset),
   });
-  return requestJson<DocumentChunksResponse>(
-    `/documents/${encodeURIComponent(documentId)}/chunks?${params.toString()}`,
+  return requestApiJson<DocumentChunksResponse>(
+    `${API_BASE_URL}/documents/${encodeURIComponent(documentId)}/chunks?${params.toString()}`,
     signal ? { signal } : undefined,
   );
 }
-
-export const listDocuments = fetchWorkspaceDocuments;
-export const getDocumentChunks = fetchDocumentChunks;

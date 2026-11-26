@@ -73,9 +73,15 @@ export function useChat() {
   const [isLoadingConversation, setIsLoadingConversation] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const getConversationAbortRef = useRef<AbortController | null>(null);
+  const selectedWorkspaceIdRef = useRef<string>(selectedWorkspaceId);
+  const executionSeqRef = useRef<number>(0);
   const conversationLoadSeqRef = useRef<number>(0);
   const conversationsListSeqRef = useRef<number>(0);
   const workspacesListSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    selectedWorkspaceIdRef.current = selectedWorkspaceId;
+  }, [selectedWorkspaceId]);
 
   useEffect(() => {
     return () => {
@@ -135,6 +141,7 @@ export function useChat() {
   }, []);
 
   const stopGeneration = useCallback(() => {
+    executionSeqRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -161,6 +168,7 @@ export function useChat() {
   const selectWorkspace = useCallback(
     (workspaceId: string) => {
       if (workspaceId !== selectedWorkspaceId) {
+        selectedWorkspaceIdRef.current = workspaceId;
         conversationLoadSeqRef.current += 1;
         getConversationAbortRef.current?.abort();
         getConversationAbortRef.current = null;
@@ -208,6 +216,7 @@ export function useChat() {
         setActiveConversationId(detail.id);
         const targetWorkspaceId = detail.workspace_id ?? '';
         if (targetWorkspaceId !== selectedWorkspaceId) {
+          selectedWorkspaceIdRef.current = targetWorkspaceId;
           setSelectedWorkspaceId(targetWorkspaceId);
           void refreshConversations(targetWorkspaceId || undefined);
         }
@@ -290,6 +299,9 @@ export function useChat() {
 
   const executeCompletion = useCallback(
     async (history: UIMessage[]) => {
+      const seq = ++executionSeqRef.current;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       setIsLoading(true);
       setError(null);
 
@@ -312,6 +324,9 @@ export function useChat() {
 
       try {
         const response = await createChatCompletion(request);
+        if (controller.signal.aborted || seq !== executionSeqRef.current) {
+          return;
+        }
         const assistantMessage: UIMessage = {
           id: generateId(),
           role: 'assistant',
@@ -323,6 +338,9 @@ export function useChat() {
         setMessages([...history, assistantMessage]);
         setLastFailedInput(null);
       } catch (err) {
+        if (controller.signal.aborted || seq !== executionSeqRef.current) {
+          return;
+        }
         const apiErr =
           err instanceof ApiError
             ? err
@@ -333,7 +351,10 @@ export function useChat() {
           setLastFailedInput(lastMsg.content);
         }
       } finally {
-        setIsLoading(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+          setIsLoading(false);
+        }
       }
     },
     [settings],
@@ -342,6 +363,7 @@ export function useChat() {
   const executeRAGStream = useCallback(
     async (history: UIMessage[], question: string, workspaceId: string) => {
       const assistantId = generateId();
+      const seq = ++executionSeqRef.current;
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
@@ -362,6 +384,10 @@ export function useChat() {
       setMessages([...history, streamingPlaceholder]);
 
       let streamErrored = false;
+      const isActiveExecution = () =>
+        !controller.signal.aborted &&
+        seq === executionSeqRef.current &&
+        selectedWorkspaceIdRef.current === workspaceId;
 
       try {
         await streamRAGResponse(workspaceId, question, {
@@ -372,13 +398,13 @@ export function useChat() {
           max_tokens: settings.maxTokens >= 1 ? settings.maxTokens : 1024,
           signal: controller.signal,
           onConversationId: (convId) => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             setActiveConversationId(convId);
           },
           onSources: (sources) => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             setMessages((prev) =>
@@ -386,7 +412,7 @@ export function useChat() {
             );
           },
           onToken: (token) => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             setMessages((prev) =>
@@ -396,7 +422,7 @@ export function useChat() {
             );
           },
           onMetrics: (metrics) => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             setMessages((prev) =>
@@ -404,7 +430,7 @@ export function useChat() {
             );
           },
           onDone: () => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             setMessages((prev) =>
@@ -416,21 +442,28 @@ export function useChat() {
             void refreshConversations(workspaceId);
           },
           onError: (errMessage) => {
-            if (controller.signal.aborted) {
+            if (!isActiveExecution()) {
               return;
             }
             streamErrored = true;
             setError(new ApiError(502, errMessage, null, true));
             setLastFailedInput(question);
             setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === assistantId ? { ...msg, isStreaming: false } : msg,
-              ),
+              prev
+                .filter(
+                  (msg) =>
+                    !(
+                      msg.id === assistantId &&
+                      !msg.content &&
+                      (!msg.sources || msg.sources.length === 0)
+                    ),
+                )
+                .map((msg) => (msg.id === assistantId ? { ...msg, isStreaming: false } : msg)),
             );
           },
         });
 
-        if (!controller.signal.aborted && !streamErrored) {
+        if (isActiveExecution() && !streamErrored) {
           setMessages((prev) =>
             prev.map((msg) =>
               msg.id === assistantId && msg.isStreaming
@@ -440,7 +473,7 @@ export function useChat() {
           );
         }
       } catch (err) {
-        if (controller.signal.aborted) {
+        if (!isActiveExecution()) {
           return;
         }
         const apiErr =
@@ -548,6 +581,7 @@ export function useChat() {
   }, [startNewChat]);
 
   const resetSessionData = useCallback(() => {
+    selectedWorkspaceIdRef.current = '';
     conversationLoadSeqRef.current += 1;
     conversationsListSeqRef.current += 1;
     workspacesListSeqRef.current += 1;

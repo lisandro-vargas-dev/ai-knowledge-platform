@@ -4,6 +4,7 @@ import { DEFAULT_CHUNK_PAGE_SIZE } from '../../hooks/useDocuments';
 import type {
   DocumentChunksResponse,
   DocumentItem,
+  DuplicateConflictState,
   UploadProgressState,
 } from '../../types/document';
 import { ChunkViewerModal } from './ChunkViewerModal';
@@ -17,9 +18,13 @@ interface DocumentManagerModalProps {
   isLoading: boolean;
   isUploading: boolean;
   uploadProgress: UploadProgressState | null;
+  duplicateConflict?: DuplicateConflictState | null;
+  onReplaceDuplicate?: () => void | Promise<unknown>;
+  onDismissDuplicateConflict?: () => void;
   deletingDocumentId: string | null;
   error: string | null;
   inspectedDocumentId: string | null;
+  highlightedChunkIndex?: number | null;
   chunksData: DocumentChunksResponse | null;
   isLoadingChunks: boolean;
   chunksError: string | null;
@@ -44,9 +49,13 @@ export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
   isLoading,
   isUploading,
   uploadProgress,
+  duplicateConflict = null,
+  onReplaceDuplicate,
+  onDismissDuplicateConflict,
   deletingDocumentId,
   error,
   inspectedDocumentId,
+  highlightedChunkIndex = null,
   chunksData,
   isLoadingChunks,
   chunksError,
@@ -143,9 +152,12 @@ export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
               onUpload={onUploadFiles}
               isUploading={isUploading}
               uploadProgress={uploadProgress}
+              duplicateConflict={duplicateConflict}
+              onReplaceDuplicate={onReplaceDuplicate}
+              onDismissDuplicateConflict={onDismissDuplicateConflict}
             />
 
-            {error && (
+            {error && !duplicateConflict && (
               <div
                 role="alert"
                 data-testid="document-manager-error"
@@ -189,6 +201,7 @@ export const DocumentManagerModal: React.FC<DocumentManagerModalProps> = ({
       <ChunkViewerModal
         isOpen={isChunkViewerOpen}
         chunksData={chunksData}
+        targetChunkIndex={highlightedChunkIndex}
         isLoading={isLoadingChunks}
         error={chunksError}
         onClose={onCloseChunkViewer}

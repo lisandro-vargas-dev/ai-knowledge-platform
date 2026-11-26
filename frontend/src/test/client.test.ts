@@ -498,3 +498,58 @@ describe('API Client & Error Handling', () => {
     });
   });
 });
+
+
+describe('Phase 4 API Hardening — 409 Conflict & Premature SSE EOF', () => {
+  const savedFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  it('extracts structured existingDocumentId and existingFilename from HTTP 409 conflict payload', () => {
+    const err = parseErrorResponse(409, {
+      detail: {
+        message: 'Document already exists in workspace.',
+        existing_document_id: 'doc-dup-42',
+        filename: 'manual.pdf',
+      },
+    });
+
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(409);
+    expect(err.message).toBe('Document already exists in workspace.');
+    expect(err.existingDocumentId).toBe('doc-dup-42');
+    expect(err.existingFilename).toBe('manual.pdf');
+    expect(err.isRetryable).toBe(false);
+  });
+
+  it('throws retryable ApiError when SSE stream closes before emitting done or error event', async () => {
+    const encoder = new TextEncoder();
+    const partialStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: token\ndata: {"token":"Partial text"}\n\n'));
+        controller.close();
+      },
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      body: partialStream,
+    });
+
+    const tokens: string[] = [];
+    await expect(
+      streamRAGResponse('ws-eof', 'Incomplete stream', {
+        onToken: (tok) => tokens.push(tok),
+      }),
+    ).rejects.toMatchObject({
+      status: 0,
+      isRetryable: true,
+      message: 'Stream ended prematurely before completion',
+    });
+
+    expect(tokens).toEqual(['Partial text']);
+  });
+});

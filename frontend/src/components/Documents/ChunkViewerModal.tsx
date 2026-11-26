@@ -1,6 +1,7 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -13,6 +14,7 @@ import type { DocumentChunksResponse } from '../../types/document';
 interface ChunkViewerModalProps {
   isOpen: boolean;
   chunksData: DocumentChunksResponse | null;
+  targetChunkIndex?: number | null;
   isLoading?: boolean;
   error?: string | null;
   onClose: () => void;
@@ -23,12 +25,15 @@ interface ChunkViewerModalProps {
 export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
   isOpen,
   chunksData,
+  targetChunkIndex = null,
   isLoading = false,
   error = null,
   onClose,
   onPageChange,
   onClearError,
 }) => {
+  const highlightedCardRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -44,6 +49,16 @@ export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen, onClose]);
+
+  useEffect(() => {
+    if (!isOpen || targetChunkIndex === null || isLoading) {
+      return;
+    }
+    const targetEl = highlightedCardRef.current;
+    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [isOpen, targetChunkIndex, isLoading, chunksData]);
 
   if (!isOpen) {
     return null;
@@ -140,37 +155,95 @@ export const ChunkViewerModal: React.FC<ChunkViewerModalProps> = ({
               No chunks were generated for this document.
             </div>
           ) : (
-            chunks.map((chunk) => (
-              <article
-                key={chunk.id}
-                data-testid="chunk-card"
-                className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 space-y-2"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-indigo-300 font-mono">
-                    Chunk #{chunk.chunk_index}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono">
-                      {chunk.character_count} chars
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium ${
-                        chunk.has_embedding
-                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/80'
-                          : 'bg-slate-900 text-slate-400 border-slate-800'
-                      }`}
-                    >
-                      <Cpu className="w-3 h-3" />
-                      {chunk.has_embedding ? 'Embedded' : 'No Embedding'}
-                    </span>
+            chunks.map((chunk) => {
+              const meta = chunk.metadata_json ?? null;
+              const isFicha =
+                chunk.chunk_index === 0 || meta?.chunk_type === 'document_ficha';
+              const sectionHeading =
+                typeof meta?.section_heading === 'string' && meta.section_heading.trim()
+                  ? meta.section_heading.trim()
+                  : null;
+              const pageNumber =
+                typeof meta?.page_number === 'number' && Number.isFinite(meta.page_number)
+                  ? meta.page_number
+                  : null;
+              const isHighlighted =
+                targetChunkIndex !== null && chunk.chunk_index === targetChunkIndex;
+
+              return (
+                <article
+                  key={chunk.id}
+                  ref={isHighlighted ? highlightedCardRef : undefined}
+                  data-testid="chunk-card"
+                  data-highlighted={isHighlighted ? 'true' : 'false'}
+                  className={`rounded-xl border p-3.5 space-y-2 transition-colors ${
+                    isHighlighted
+                      ? 'border-indigo-500 bg-indigo-950/35 ring-1 ring-indigo-500/60'
+                      : 'border-slate-800 bg-slate-950/80'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-indigo-300 font-mono">
+                        Chunk #{chunk.chunk_index}
+                      </span>
+                      {isHighlighted && (
+                        <span
+                          data-testid="chunk-target-badge"
+                          className="px-1.5 py-0.5 rounded bg-indigo-600/30 border border-indigo-500/70 text-indigo-200 text-[10px] font-semibold"
+                        >
+                          Target Citation
+                        </span>
+                      )}
+                      {isFicha && (
+                        <span
+                          data-testid="chunk-ficha-badge"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/70 text-amber-300 text-[10px] font-medium"
+                        >
+                          <BookOpen className="w-3 h-3" />
+                          Document Sheet (Chunk #0)
+                        </span>
+                      )}
+                      {sectionHeading && (
+                        <span
+                          data-testid="chunk-section-badge"
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 text-[10px] truncate max-w-[240px]"
+                          title={sectionHeading}
+                        >
+                          {sectionHeading}
+                        </span>
+                      )}
+                      {pageNumber !== null && (
+                        <span
+                          data-testid="chunk-page-badge"
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 text-[10px] font-mono"
+                        >
+                          Page {pageNumber}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono">
+                        {chunk.character_count} chars
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium ${
+                          chunk.has_embedding
+                            ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/80'
+                            : 'bg-slate-900 text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        <Cpu className="w-3 h-3" />
+                        {chunk.has_embedding ? 'Embedded' : 'No Embedding'}
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <pre className="whitespace-pre-wrap break-words font-mono text-xs text-slate-200 leading-relaxed">
-                  {chunk.content}
-                </pre>
-              </article>
-            ))
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-slate-200 leading-relaxed">
+                    {chunk.content}
+                  </pre>
+                </article>
+              );
+            })
           )}
         </div>
 

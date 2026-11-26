@@ -1,6 +1,6 @@
-import type { Citation, RAGMetrics, RAGSourceCitation, SearchMode } from './chat';
+import type { RAGMetrics, RAGSourceCitation, SearchMode } from './chat';
 
-export type { Citation, RAGMetrics, SearchMode };
+export type { RAGMetrics, SearchMode };
 
 export interface Conversation {
   id: string;
@@ -31,10 +31,4 @@ export interface CreateConversationPayload {
 
 export interface UpdateConversationPayload {
   title?: string;
-}
-
-export interface ConversationRAGQueryParams {
-  question: string;
-  conversation_id?: string | null;
-  search_mode?: SearchMode;
 }

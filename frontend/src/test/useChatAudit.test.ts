@@ -396,3 +396,77 @@ describe('useChat Audit Hardening — Workspace Switching & Stream Cancellation'
     expect(unmountSignal?.aborted).toBe(true);
   });
 });
+
+
+describe('useChat Direct Completion Cancellation & Error Placeholder Cleanup', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
+  });
+
+  it('ignores late direct completion response when user calls stopGeneration or clearChat mid-flight', async () => {
+    let resolveCompletion!: (value: {
+      message: string;
+      model: string;
+      usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    }) => void;
+
+    vi.mocked(apiClient.createChatCompletion).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCompletion = resolve;
+        }),
+    );
+
+    const { result } = renderHook(() => useChat());
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.sendMessage('Direct question before stop');
+    });
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(true);
+    });
+
+    act(() => {
+      result.current.stopGeneration();
+      result.current.clearChat();
+    });
+
+    await act(async () => {
+      resolveCompletion({
+        message: 'Stale late response',
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      });
+      await sendPromise;
+    });
+
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.isLoading).toBe(false);
+  });
+
+  it('removes empty assistant streaming placeholder when SSE emits error before any tokens arrive', async () => {
+    vi.mocked(apiClient.streamRAGResponse).mockImplementationOnce(
+      async (_wsId, _q, options) => {
+        options?.onError?.('Upstream provider failed before first token');
+      },
+    );
+
+    const { result } = renderHook(() => useChat());
+    act(() => {
+      result.current.setSelectedWorkspaceId('ws-err');
+    });
+
+    await act(async () => {
+      await result.current.sendMessage('Trigger stream error');
+    });
+
+    expect(result.current.messages).toHaveLength(1);
+    expect(result.current.messages[0].role).toBe('user');
+    expect(result.current.error?.message).toBe('Upstream provider failed before first token');
+    expect(result.current.lastFailedInput).toBe('Trigger stream error');
+  });
+});

@@ -166,3 +166,41 @@ describe('documentApi', () => {
     );
   });
 });
+
+
+describe('documentApi Duplicate Replacement Support', () => {
+  const savedFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  it('appends on_duplicate=replace query param when requested', async () => {
+    const doc = {
+      id: 'doc-replaced-1',
+      workspace_id: 'ws-1',
+      filename: 'manual.md',
+      file_type: 'md',
+      content_type: 'text/markdown',
+      file_size_bytes: 128,
+      chunk_count: 2,
+      status: 'indexed',
+      created_at: '2026-11-26T10:00:00Z',
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 201,
+      json: async () => doc,
+    });
+
+    const file = new File(['# Replaced'], 'manual.md', { type: 'text/markdown' });
+    const res = await uploadDocuments('ws-1', [file], undefined, { onDuplicate: 'replace' });
+
+    expect(res).toEqual([doc]);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/workspaces/ws-1/documents/upload?on_duplicate=replace',
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
+});

@@ -243,3 +243,137 @@ describe('useDocuments & DocumentManagerModal Audit Hardening', () => {
     expect(result.current.chunksError).toBeNull();
   });
 });
+
+
+describe('useDocuments Duplicate 409 Conflict & Targeted Citation Jump', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(documentApi.fetchWorkspaceDocuments).mockResolvedValue([]);
+  });
+
+  it('shows HTTP 409 conflict banner and retries with onDuplicate=replace when clicking Replace existing', async () => {
+    vi.mocked(documentApi.uploadDocuments)
+      .mockRejectedValueOnce(
+        new ApiError(
+          409,
+          'Document already exists in workspace.',
+          'Document already exists in workspace.',
+          false,
+          { existingDocumentId: 'doc-old-1', existingFilename: 'spec.pdf' },
+        ),
+      )
+      .mockResolvedValueOnce([
+        {
+          id: 'doc-new-2',
+          workspace_id: 'ws-dup',
+          filename: 'spec.pdf',
+          file_type: 'pdf',
+          content_type: 'application/pdf',
+          file_size_bytes: 200,
+          chunk_count: 3,
+          status: 'indexed',
+          created_at: '2026-11-26T10:00:00Z',
+        },
+      ]);
+
+    function ConflictHarness() {
+      const docs = useDocuments('ws-dup');
+      return (
+        <DocumentManagerModal
+          isOpen={true}
+          workspaceName="Dup WS"
+          documents={docs.documents}
+          isLoading={docs.isLoading}
+          isUploading={docs.isUploading}
+          uploadProgress={docs.uploadProgress}
+          duplicateConflict={docs.duplicateConflict}
+          onReplaceDuplicate={docs.replaceDuplicateUpload}
+          onDismissDuplicateConflict={docs.dismissDuplicateConflict}
+          deletingDocumentId={docs.deletingDocumentId}
+          error={docs.error}
+          inspectedDocumentId={docs.inspectedDocumentId}
+          highlightedChunkIndex={docs.highlightedChunkIndex}
+          chunksData={docs.chunksData}
+          isLoadingChunks={docs.isLoadingChunks}
+          chunksError={docs.chunksError}
+          onClose={vi.fn()}
+          onRefresh={() => void docs.refreshDocuments()}
+          onUploadFiles={docs.uploadFiles}
+          onDeleteDocument={docs.removeDocument}
+          onInspectChunks={docs.inspectChunks}
+          onCloseChunkViewer={docs.closeChunkViewer}
+          onClearError={docs.clearError}
+          onClearChunksError={docs.clearChunksError}
+        />
+      );
+    }
+
+    render(<ConflictHarness />);
+
+    const pdfFile = new File(['%PDF-1.4\ncontent'], 'spec.pdf', { type: 'application/pdf' });
+    const input = screen.getByTestId('document-file-input') as HTMLInputElement;
+    await userEvent.upload(input, pdfFile);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('duplicate-conflict-banner')).toHaveTextContent(
+        /Existing file: "spec\.pdf"/,
+      );
+    });
+    // Generic error banner suppressed while duplicate conflict action banner is shown
+    expect(screen.queryByTestId('document-manager-error')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('replace-duplicate-button'));
+
+    await waitFor(() => {
+      expect(documentApi.uploadDocuments).toHaveBeenNthCalledWith(
+        2,
+        'ws-dup',
+        [pdfFile],
+        expect.any(AbortSignal),
+        { onDuplicate: 'replace' },
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('duplicate-conflict-banner')).not.toBeInTheDocument();
+    });
+  });
+
+  it('computes exact page offset and highlightedChunkIndex when inspectCitation receives targetChunkIndex', async () => {
+    vi.mocked(documentApi.fetchDocumentChunks).mockResolvedValueOnce({
+      document_id: 'doc-jump',
+      filename: 'book.pdf',
+      total_chunks: 120,
+      limit: 20,
+      offset: 40,
+      chunks: [
+        {
+          id: 'c-45',
+          chunk_index: 45,
+          content: 'Target chunk 45 text.',
+          character_count: 21,
+          has_embedding: true,
+          created_at: '2026-11-26T10:00:00Z',
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useDocuments('ws-jump'));
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.inspectCitation('doc-jump', {
+        limit: 20,
+        targetChunkIndex: 45,
+      });
+    });
+
+    expect(outcome).toBe('found');
+    expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith(
+      'doc-jump',
+      20,
+      40,
+      expect.any(AbortSignal),
+    );
+    expect(result.current.highlightedChunkIndex).toBe(45);
+  });
+});

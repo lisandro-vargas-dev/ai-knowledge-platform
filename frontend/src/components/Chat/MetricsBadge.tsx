@@ -1,5 +1,12 @@
 import React, { useId, useState } from 'react';
-import { Activity, ChevronDown, ChevronUp, Coins, Database } from 'lucide-react';
+import {
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  Coins,
+  Compass,
+  Database,
+} from 'lucide-react';
 import type { RAGMetrics } from '../../types/chat';
 
 interface MetricsBadgeProps {
@@ -51,6 +58,23 @@ function resolveSearchModeBadge(mode: unknown): { label: string; className: stri
   };
 }
 
+function formatQueryTypeLabel(queryType: string): string {
+  switch (queryType) {
+    case 'factual':
+      return 'Factual';
+    case 'composite_multi_part':
+      return 'Composite Multi-Part';
+    case 'metadata_or_structure':
+      return 'Metadata / Structure';
+    case 'global_summary_or_compare':
+      return 'Global / Compare';
+    case 'conversational_followup':
+      return 'Follow-Up Coreference';
+    default:
+      return queryType.replace(/_/g, ' ');
+  }
+}
+
 export const MetricsBadge: React.FC<MetricsBadgeProps> = ({ metrics }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const detailsId = useId();
@@ -69,6 +93,24 @@ export const MetricsBadge: React.FC<MetricsBadgeProps> = ({ metrics }) => {
   const chunksRetrieved = sanitizeCount(metrics.chunks_retrieved);
   const modeBadge = resolveSearchModeBadge(metrics.search_mode);
 
+  const hasPlanningMetrics =
+    metrics.query_type !== undefined ||
+    metrics.planner_mode !== undefined ||
+    metrics.candidates_retrieved !== undefined ||
+    metrics.neighbor_expanded_count !== undefined ||
+    metrics.chunk_zero_injected !== undefined ||
+    metrics.invalid_citations_stripped !== undefined;
+  const queryType = typeof metrics.query_type === 'string' && metrics.query_type ? metrics.query_type : null;
+  const plannerMode =
+    typeof metrics.planner_mode === 'string' && metrics.planner_mode ? metrics.planner_mode : 'heuristic';
+  const planningMs = sanitizeNonNegative(metrics.planning_ms);
+  const candidatesRetrieved = sanitizeCount(metrics.candidates_retrieved);
+  const rerankedCount = sanitizeCount(metrics.reranked_count ?? metrics.chunks_retrieved);
+  const neighborExpandedCount = sanitizeCount(metrics.neighbor_expanded_count);
+  const chunkZeroInjected = Boolean(metrics.chunk_zero_injected);
+  const invalidCitationsStripped = sanitizeCount(metrics.invalid_citations_stripped);
+  const subQueries = Array.isArray(metrics.sub_queries) ? metrics.sub_queries.filter(Boolean) : [];
+
   return (
     <div data-testid="metrics-badge" className="pt-2 border-t border-slate-800/80 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/70 border border-slate-800/90 px-3 py-1.5 text-[11px]">
@@ -79,6 +121,14 @@ export const MetricsBadge: React.FC<MetricsBadgeProps> = ({ metrics }) => {
           >
             {modeBadge.label}
           </span>
+          {queryType && (
+            <span
+              data-testid="metrics-query-type"
+              className="px-1.5 py-0.5 rounded border border-slate-700/80 bg-slate-900 text-slate-300 text-[10px] font-medium shrink-0"
+            >
+              {formatQueryTypeLabel(queryType)}
+            </span>
+          )}
           <span
             data-testid="metrics-summary"
             className="font-mono text-slate-300 truncate"
@@ -189,6 +239,85 @@ export const MetricsBadge: React.FC<MetricsBadgeProps> = ({ metrics }) => {
               </div>
             </div>
           </div>
+
+          {/* Query Planning & Grounding Observability */}
+          {hasPlanningMetrics && (
+            <div
+              data-testid="metrics-op-rag"
+              className="rounded-md border border-slate-800/80 bg-slate-900/50 p-2.5 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                  <Compass className="w-3 h-3" />
+                  <span>Query Planning &amp; Grounding</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {queryType && (
+                    <code className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-sky-200 font-mono">
+                      {formatQueryTypeLabel(queryType)}
+                    </code>
+                  )}
+                  <code className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-300 font-mono">
+                    planner: {plannerMode} ({planningMs.toFixed(1)} ms)
+                  </code>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                <div className="rounded bg-slate-950/60 px-2 py-1 border border-slate-800/60">
+                  <div className="text-slate-400">Fused → Reranked</div>
+                  <code className="font-mono text-slate-200 font-medium">
+                    {candidatesRetrieved} → {rerankedCount}
+                  </code>
+                </div>
+                <div className="rounded bg-slate-950/60 px-2 py-1 border border-slate-800/60">
+                  <div className="text-slate-400">Neighbors Expanded</div>
+                  <code className="font-mono text-slate-200 font-medium">
+                    {neighborExpandedCount}
+                  </code>
+                </div>
+                <div className="rounded bg-slate-950/60 px-2 py-1 border border-slate-800/60">
+                  <div className="text-slate-400">Doc Sheet (#0)</div>
+                  <code
+                    className={`font-mono font-medium ${
+                      chunkZeroInjected ? 'text-amber-300' : 'text-slate-400'
+                    }`}
+                  >
+                    {chunkZeroInjected ? 'Injected' : 'Not needed'}
+                  </code>
+                </div>
+                <div className="rounded bg-slate-950/60 px-2 py-1 border border-slate-800/60">
+                  <div className="text-slate-400">Citations Stripped</div>
+                  <code
+                    className={`font-mono font-medium ${
+                      invalidCitationsStripped > 0 ? 'text-rose-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {invalidCitationsStripped}
+                  </code>
+                </div>
+              </div>
+
+              {subQueries.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] text-slate-400 uppercase tracking-wide">
+                    Sub-Queries ({subQueries.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {subQueries.map((sq, idx) => (
+                      <code
+                        key={`${idx}-${sq}`}
+                        className="px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-[10px] text-slate-300 font-mono max-w-full truncate"
+                        title={sq}
+                      >
+                        {idx + 1}. {sq}
+                      </code>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

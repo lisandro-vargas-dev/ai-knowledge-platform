@@ -129,3 +129,66 @@ describe('ChunkViewerModal', () => {
     expect(onClearError).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe('ChunkViewerModal Rich Metadata & Target Highlighting', () => {
+  it('renders Document Sheet, Section, Page badges and highlights targetChunkIndex card', () => {
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const enrichedChunks: DocumentChunksResponse = {
+      document_id: 'doc-enriched',
+      filename: 'handbook.pdf',
+      total_chunks: 60,
+      limit: 50,
+      offset: 0,
+      chunks: [
+        {
+          id: 'c-0',
+          chunk_index: 0,
+          content: 'Document Sheet: Title: Handbook.',
+          character_count: 32,
+          has_embedding: true,
+          metadata_json: {
+            chunk_type: 'document_ficha',
+            section_heading: 'Document Sheet',
+          },
+          created_at: '2026-11-26T10:00:00Z',
+        },
+        {
+          id: 'c-12',
+          chunk_index: 12,
+          content: 'Targeted governance clause inside Chapter 2.',
+          character_count: 44,
+          has_embedding: true,
+          metadata_json: {
+            section_heading: 'Chapter 2 Governance',
+            page_number: 14,
+          },
+          created_at: '2026-11-26T10:00:12Z',
+        },
+      ],
+    };
+
+    render(
+      <ChunkViewerModal
+        isOpen={true}
+        chunksData={enrichedChunks}
+        targetChunkIndex={12}
+        onClose={vi.fn()}
+        onPageChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('chunk-ficha-badge')).toHaveTextContent('Document Sheet (Chunk #0)');
+    const sectionBadges = screen.getAllByTestId('chunk-section-badge');
+    expect(sectionBadges.some((el) => el.textContent?.includes('Chapter 2 Governance'))).toBe(true);
+    expect(screen.getByTestId('chunk-page-badge')).toHaveTextContent('Page 14');
+
+    const cards = screen.getAllByTestId('chunk-card');
+    expect(cards[0]).toHaveAttribute('data-highlighted', 'false');
+    expect(cards[1]).toHaveAttribute('data-highlighted', 'true');
+    expect(screen.getByTestId('chunk-target-badge')).toHaveTextContent('Target Citation');
+    expect(scrollIntoViewMock).toHaveBeenCalled();
+  });
+});

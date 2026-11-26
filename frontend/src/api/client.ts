@@ -113,17 +113,32 @@ export async function apiFetch(input: string, options?: ApiFetchOptions): Promis
   return response;
 }
 
+export interface ApiErrorConflictMeta {
+  existingDocumentId?: string;
+  existingFilename?: string;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string | null;
   readonly isRetryable: boolean;
+  readonly existingDocumentId?: string;
+  readonly existingFilename?: string;
 
-  constructor(status: number, message: string, detail: string | null = null, isRetryable?: boolean) {
+  constructor(
+    status: number,
+    message: string,
+    detail: string | null = null,
+    isRetryable?: boolean,
+    conflictMeta?: ApiErrorConflictMeta,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.detail = detail;
     this.isRetryable = isRetryable ?? (status === 0 || [429, 502, 503, 504].includes(status));
+    this.existingDocumentId = conflictMeta?.existingDocumentId;
+    this.existingFilename = conflictMeta?.existingFilename;
   }
 }
 
@@ -131,6 +146,8 @@ function getFallbackMessage(status: number): string {
   switch (status) {
     case 401:
       return 'Authentication error — check backend API key configuration.';
+    case 409:
+      return 'Document already exists in this workspace.';
     case 413:
       return 'Uploaded file exceeds the maximum allowed size of 20 MB.';
     case 422:
@@ -153,6 +170,7 @@ function getFallbackMessage(status: number): string {
 export function parseErrorResponse(status: number, data: unknown): ApiError {
   let message = getFallbackMessage(status);
   let detail: string | null = null;
+  let conflictMeta: ApiErrorConflictMeta | undefined;
 
   if (typeof data === 'object' && data !== null) {
     const payload = data as BackendErrorPayload;
@@ -172,11 +190,47 @@ export function parseErrorResponse(status: number, data: unknown): ApiError {
       if (messages.length > 0) {
         detail = messages.join('; ');
       }
+    } else if (typeof payload.detail === 'object' && payload.detail !== null) {
+      const detailObj = payload.detail;
+      const objMsg =
+        typeof detailObj.message === 'string' && detailObj.message.trim()
+          ? detailObj.message.trim()
+          : '';
+      const existingFilename =
+        typeof detailObj.filename === 'string' && detailObj.filename.trim()
+          ? detailObj.filename.trim()
+          : undefined;
+      const existingDocumentId =
+        typeof detailObj.existing_document_id === 'string' && detailObj.existing_document_id.trim()
+          ? detailObj.existing_document_id.trim()
+          : undefined;
+
+      if (existingDocumentId || existingFilename) {
+        conflictMeta = { existingDocumentId, existingFilename };
+      }
+      if (objMsg) {
+        detail = objMsg;
+        if (!payload.error) {
+          message = objMsg;
+        }
+      } else if (existingFilename) {
+        detail = `"${existingFilename}" already exists in this workspace.`;
+        if (!payload.error) {
+          message = detail;
+        }
+      }
     }
   }
 
   const isRetryable = status === 0 || [429, 502, 503, 504].includes(status);
-  return new ApiError(status, message, detail, isRetryable);
+  return new ApiError(status, message, detail, isRetryable, conflictMeta);
+}
+
+export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return err instanceof DOMException && err.name === 'AbortError';
 }
 
 export async function checkHealth(): Promise<HealthResponse> {
@@ -205,11 +259,14 @@ export async function checkHealth(): Promise<HealthResponse> {
   }
 }
 
-async function requestApiJson<T>(url: string, options?: ApiFetchOptions): Promise<T> {
+export async function requestApiJson<T>(url: string, options?: ApiFetchOptions): Promise<T> {
   let response: Response;
   try {
     response = await apiFetch(url, options);
   } catch (err) {
+    if (isAbortError(err, options?.signal)) {
+      throw err;
+    }
     throw new ApiError(
       0,
       'Failed to connect to backend service',
@@ -228,11 +285,16 @@ async function requestApiJson<T>(url: string, options?: ApiFetchOptions): Promis
     throw parseErrorResponse(response.status, data);
   }
 
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
   return (await response.json()) as T;
 }
 
 export async function createChatCompletion(
   payload: ChatCompletionRequest,
+  signal?: AbortSignal,
 ): Promise<ChatCompletionResponse> {
   return requestApiJson<ChatCompletionResponse>(`${API_BASE_URL}/chat/completions`, {
     method: 'POST',
@@ -240,6 +302,7 @@ export async function createChatCompletion(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
 }
 
@@ -294,10 +357,13 @@ export function parseSSEFrame(rawFrame: string): ParsedSSEFrame | null {
   };
 }
 
-function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
+function dispatchSSEFrame(
+  rawFrame: string,
+  options: StreamRAGOptions,
+): 'done' | 'error' | null {
   const parsed = parseSSEFrame(rawFrame);
   if (!parsed) {
-    return;
+    return null;
   }
 
   if (parsed.event === 'metrics') {
@@ -309,7 +375,7 @@ function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
     } catch (err) {
       console.warn('Failed to parse SSE metrics payload:', err);
     }
-    return;
+    return null;
   }
 
   let payload: Record<string, unknown>;
@@ -319,7 +385,7 @@ function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
     options.onError?.(
       err instanceof Error ? `Invalid stream payload: ${err.message}` : 'Invalid stream payload',
     );
-    return;
+    return 'error';
   }
 
   switch (parsed.event) {
@@ -328,36 +394,29 @@ function dispatchSSEFrame(rawFrame: string, options: StreamRAGOptions): void {
         ? (payload.sources as RAGSourceCitation[])
         : [];
       options.onSources?.(sources);
-      break;
+      return null;
     }
     case 'token': {
       if (typeof payload.token === 'string') {
         options.onToken?.(payload.token);
       }
-      break;
+      return null;
     }
     case 'done': {
       const finishReason =
         typeof payload.finish_reason === 'string' ? payload.finish_reason : 'stop';
       options.onDone?.({ finish_reason: finishReason });
-      break;
+      return 'done';
     }
     case 'error': {
       const errorMessage =
         typeof payload.error === 'string' ? payload.error : 'Streaming generation failed';
       options.onError?.(errorMessage);
-      break;
+      return 'error';
     }
     default:
-      break;
+      return null;
   }
-}
-
-function isAbortError(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) {
-    return true;
-  }
-  return err instanceof DOMException && err.name === 'AbortError';
 }
 
 export async function streamRAGResponse(
@@ -429,6 +488,7 @@ export async function streamRAGResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let receivedTerminalEvent = false;
   const frameSeparator = /\r?\n\r?\n/;
 
   const drainBuffer = () => {
@@ -437,7 +497,10 @@ export async function streamRAGResponse(
       const rawFrame = buffer.slice(0, match.index);
       buffer = buffer.slice(match.index + match[0].length);
       if (rawFrame.trim()) {
-        dispatchSSEFrame(rawFrame, options);
+        const outcome = dispatchSSEFrame(rawFrame, options);
+        if (outcome === 'done' || outcome === 'error') {
+          receivedTerminalEvent = true;
+        }
       }
     }
   };
@@ -464,7 +527,18 @@ export async function streamRAGResponse(
       buffer += decoder.decode();
       drainBuffer();
       if (buffer.trim()) {
-        dispatchSSEFrame(buffer, options);
+        const outcome = dispatchSSEFrame(buffer, options);
+        if (outcome === 'done' || outcome === 'error') {
+          receivedTerminalEvent = true;
+        }
+      }
+      if (!receivedTerminalEvent) {
+        throw new ApiError(
+          0,
+          'Stream ended prematurely before completion',
+          'Server closed SSE connection before emitting a terminal event.',
+          true,
+        );
       }
     }
   } catch (err) {

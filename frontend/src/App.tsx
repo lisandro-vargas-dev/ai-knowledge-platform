@@ -68,15 +68,19 @@ export default function App() {
     isLoading: isLoadingDocuments,
     isUploading: isUploadingDocuments,
     uploadProgress,
+    duplicateConflict,
     deletingDocumentId,
     deletedDocumentIds,
     error: documentsError,
     inspectedDocumentId,
+    highlightedChunkIndex,
     chunksData,
     isLoadingChunks,
     chunksError,
     refreshDocuments,
     uploadFiles,
+    replaceDuplicateUpload,
+    dismissDuplicateConflict,
     removeDocument,
     inspectChunks,
     inspectCitation,
@@ -191,7 +195,12 @@ export default function App() {
             isLoading={isLoading}
             isLoadingConversation={isLoadingConversation}
             removedDocumentIds={deletedDocumentIds}
-            onInspectCitation={(source) => inspectCitation(source.document_id)}
+            onInspectCitation={(source) =>
+              inspectCitation(source.document_id, {
+                limit: DEFAULT_CHUNK_PAGE_SIZE,
+                targetChunkIndex: source.chunk_index,
+              })
+            }
           />
 
           <ErrorBanner
@@ -217,9 +226,13 @@ export default function App() {
         isLoading={isLoadingDocuments}
         isUploading={isUploadingDocuments}
         uploadProgress={uploadProgress}
+        duplicateConflict={duplicateConflict}
+        onReplaceDuplicate={replaceDuplicateUpload}
+        onDismissDuplicateConflict={dismissDuplicateConflict}
         deletingDocumentId={deletingDocumentId}
         error={documentsError}
         inspectedDocumentId={inspectedDocumentId}
+        highlightedChunkIndex={highlightedChunkIndex}
         chunksData={chunksData}
         isLoadingChunks={isLoadingChunks}
         chunksError={chunksError}
@@ -241,6 +254,7 @@ export default function App() {
         <ChunkViewerModal
           isOpen={inspectedDocumentId !== null}
           chunksData={chunksData}
+          targetChunkIndex={highlightedChunkIndex}
           isLoading={isLoadingChunks}
           error={chunksError}
           onClose={closeChunkViewer}

@@ -44,7 +44,17 @@ export interface HealthResponse {
 
 export interface BackendErrorPayload {
   error?: string;
-  detail?: string | Array<{ msg?: string }> | null;
+  detail?:
+    | string
+    | Array<{ msg?: string }>
+    | {
+        message?: string;
+        code?: string;
+        existing_document_id?: string;
+        filename?: string;
+        [key: string]: unknown;
+      }
+    | null;
 }
 
 export interface RAGSourceCitation {
@@ -62,8 +72,6 @@ export interface RAGSourceCitation {
   lexical_rank?: number | null;
   metadata_json?: Record<string, unknown> | null;
 }
-
-export type Citation = RAGSourceCitation;
 
 export interface RAGQueryRequest {
   question: string;
@@ -94,6 +102,15 @@ export interface RAGMetrics {
   tokens_per_second: number;
   chunks_retrieved: number;
   search_mode: 'hybrid' | 'semantic' | 'lexical' | string;
+  query_type?: string;
+  planner_mode?: string;
+  sub_queries?: string[];
+  planning_ms?: number;
+  candidates_retrieved?: number;
+  reranked_count?: number;
+  neighbor_expanded_count?: number;
+  chunk_zero_injected?: boolean;
+  invalid_citations_stripped?: number;
 }
 
 export interface StreamRAGOptions {
@@ -112,8 +129,6 @@ export interface StreamRAGOptions {
   onDone?: (meta: StreamDoneMeta) => void;
   onError?: (error: string) => void;
 }
-
-export type StreamCallbacks = StreamRAGOptions;
 
 export interface WorkspaceItem {
   id: string;

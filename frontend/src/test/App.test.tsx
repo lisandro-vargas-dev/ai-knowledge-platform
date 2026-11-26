@@ -1077,3 +1077,121 @@ describe('AI Knowledge Platform Frontend — Auth Flow & Tenant Reset', () => {
     expect(selector.value).toBe('ws-created-1');
   });
 });
+
+
+describe('AI Knowledge Platform Frontend — Phase 4 Citation Page Jump & Settings Scope', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    seedAuthenticatedSession();
+    vi.mocked(apiClient.checkHealth).mockResolvedValue({ status: 'ok' });
+    vi.mocked(apiClient.listWorkspaces).mockResolvedValue({
+      items: [
+        {
+          id: 'ws-p4-1',
+          name: 'Phase 4 WS',
+          created_at: '2026-11-26T10:00:00Z',
+          updated_at: '2026-11-26T10:00:00Z',
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([]);
+    vi.mocked(documentApi.fetchWorkspaceDocuments).mockResolvedValue([]);
+  });
+
+  it('opens ChunkViewerModal at exact target page offset for deep citation and displays System Prompt scope note', async () => {
+    vi.mocked(conversationApi.listConversations).mockResolvedValue([
+      {
+        id: 'conv-deep-1',
+        workspace_id: 'ws-p4-1',
+        title: 'Deep Jump Thread',
+        created_at: '2026-11-26T10:00:00Z',
+        updated_at: '2026-11-26T10:01:00Z',
+      },
+    ]);
+    vi.mocked(conversationApi.getConversation).mockResolvedValueOnce({
+      id: 'conv-deep-1',
+      workspace_id: 'ws-p4-1',
+      title: 'Deep Jump Thread',
+      created_at: '2026-11-26T10:00:00Z',
+      updated_at: '2026-11-26T10:01:00Z',
+      messages: [
+        {
+          id: 'm-u',
+          conversation_id: 'conv-deep-1',
+          role: 'user',
+          content: 'Check deep section',
+          citations: null,
+          created_at: '2026-11-26T10:00:00Z',
+        },
+        {
+          id: 'm-a',
+          conversation_id: 'conv-deep-1',
+          role: 'assistant',
+          content: 'Verified in [Source 1].',
+          citations: [
+            {
+              chunk_id: 'chunk-65',
+              document_id: 'doc-deep-65',
+              document_name: 'manual_operativo.pdf',
+              chunk_index: 65,
+              content: 'Clause from page 2 of chunks.',
+              similarity_score: 0.92,
+              metadata_json: { section_heading: 'Capítulo 5', page_number: 42 },
+            },
+          ],
+          created_at: '2026-11-26T10:01:00Z',
+        },
+      ],
+    });
+    vi.mocked(documentApi.fetchDocumentChunks).mockResolvedValueOnce({
+      document_id: 'doc-deep-65',
+      filename: 'manual_operativo.pdf',
+      total_chunks: 90,
+      limit: 50,
+      offset: 50,
+      chunks: [
+        {
+          id: 'chunk-65',
+          chunk_index: 65,
+          content: 'Clause from page 2 of chunks.',
+          character_count: 29,
+          has_embedding: true,
+          metadata_json: { section_heading: 'Capítulo 5', page_number: 42 },
+          created_at: '2026-11-26T10:00:00Z',
+        },
+      ],
+    });
+
+    renderApp();
+
+    const settingsBtn = screen.getByRole('button', { name: /settings/i });
+    await userEvent.click(settingsBtn);
+    expect(screen.getByTestId('system-prompt-scope-note')).toHaveTextContent(
+      /Direct Chat only/i,
+    );
+
+    const threadBtn = await screen.findByRole('button', { name: /Deep Jump Thread/i });
+    await userEvent.click(threadBtn);
+
+    const inspectBtn = await screen.findByRole('button', {
+      name: /inspect chunk from manual_operativo\.pdf/i,
+    });
+    await userEvent.click(inspectBtn);
+
+    await waitFor(() => {
+      expect(documentApi.fetchDocumentChunks).toHaveBeenCalledWith(
+        'doc-deep-65',
+        50,
+        50,
+        expect.any(AbortSignal),
+      );
+      expect(screen.getByTestId('chunk-viewer-modal')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('chunk-target-badge')).toHaveTextContent('Target Citation');
+    expect(screen.getByTestId('chunk-card')).toHaveAttribute('data-highlighted', 'true');
+  });
+});

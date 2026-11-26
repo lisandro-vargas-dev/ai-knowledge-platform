@@ -19,10 +19,10 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'jsdom',
+    pool: 'threads',
     setupFiles: './src/test/setup.ts',
     exclude: ['**/node_modules/**', '**/dist/**', '**/e2e/**'],
     css: true,
-    fileParallelism: false,
     testTimeout: 15000,
   },
 });

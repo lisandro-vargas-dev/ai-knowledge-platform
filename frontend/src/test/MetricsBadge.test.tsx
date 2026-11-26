@@ -110,3 +110,51 @@ describe('MetricsBadge', () => {
     expect(details).toHaveTextContent('0.0 tok/s');
   });
 });
+
+
+describe('MetricsBadge OP RAG Observability', () => {
+  it('displays query planning, sub-queries, reranking, neighbor expansion, and stripped citations while preserving core grid counts', async () => {
+    const opMetrics: RAGMetrics = {
+      dense_retrieval_ms: 11.2,
+      lexical_retrieval_ms: 4.3,
+      rerank_ms: 2.1,
+      total_retrieval_ms: 18.5,
+      ttft_ms: 35.0,
+      llm_generation_ms: 140.0,
+      total_duration_ms: 175.0,
+      prompt_tokens: 210,
+      completion_tokens: 34,
+      total_tokens: 244,
+      tokens_per_second: 61.5,
+      chunks_retrieved: 4,
+      search_mode: 'hybrid',
+      query_type: 'composite_multi_part',
+      planner_mode: 'heuristic',
+      sub_queries: ['Solar policy target', 'Water telemetry savings'],
+      planning_ms: 0.4,
+      candidates_retrieved: 18,
+      reranked_count: 4,
+      neighbor_expanded_count: 2,
+      chunk_zero_injected: true,
+      invalid_citations_stripped: 1,
+    };
+
+    render(<MetricsBadge metrics={opMetrics} />);
+
+    expect(screen.getByTestId('metrics-query-type')).toHaveTextContent('Composite Multi-Part');
+
+    await userEvent.click(screen.getByTestId('metrics-toggle'));
+
+    const details = screen.getByTestId('metrics-details');
+    expect(details.querySelectorAll('dd')).toHaveLength(9);
+
+    const opPanel = screen.getByTestId('metrics-op-rag');
+    expect(opPanel).toHaveTextContent('planner: heuristic (0.4 ms)');
+    expect(opPanel).toHaveTextContent('18 → 4');
+    expect(opPanel).toHaveTextContent('Neighbors Expanded');
+    expect(opPanel).toHaveTextContent('Injected');
+    expect(opPanel).toHaveTextContent('Citations Stripped');
+    expect(opPanel).toHaveTextContent('1. Solar policy target');
+    expect(opPanel).toHaveTextContent('2. Water telemetry savings');
+  });
+});

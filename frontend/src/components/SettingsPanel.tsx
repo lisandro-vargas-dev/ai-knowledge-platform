@@ -71,12 +71,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
           {/* System Prompt */}
           <div className="md:col-span-2 space-y-1">
-            <label
-              htmlFor="system-prompt-input"
-              className="block font-medium text-slate-300"
-            >
-              System Prompt
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="system-prompt-input"
+                className="block font-medium text-slate-300"
+              >
+                System Prompt
+              </label>
+              <span
+                data-testid="system-prompt-scope-note"
+                className="text-[11px] text-slate-400"
+              >
+                Applies to Direct Chat only (workspace RAG uses grounded citation prompts)
+              </span>
+            </div>
             <textarea
               id="system-prompt-input"
               rows={2}

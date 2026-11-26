@@ -198,10 +198,14 @@ export const MessageItem: React.FC<MessageItemProps> = ({
         return;
       }
 
+      const pageOffset =
+        typeof source.chunk_index === 'number' && source.chunk_index >= 0
+          ? Math.floor(source.chunk_index / 50) * 50
+          : 0;
       const response = await fetchDocumentChunks(
         source.document_id,
         50,
-        0,
+        pageOffset,
         controller.signal,
       );
       if (!isMountedRef.current || controller.signal.aborted) {
@@ -376,6 +380,25 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                 const isMissing = Boolean(missingKeys[citationKey]);
                 const inspectError = inspectErrors[citationKey];
                 const inlineChunks = inlineChunksByKey[citationKey];
+                const meta = source.metadata_json ?? null;
+                const isFicha =
+                  source.chunk_index === 0 ||
+                  meta?.chunk_type === 'document_ficha' ||
+                  meta?.injected_as_ficha === true;
+                const sectionHeading =
+                  typeof meta?.section_heading === 'string' && meta.section_heading.trim()
+                    ? meta.section_heading.trim()
+                    : null;
+                const pageNumber =
+                  typeof meta?.page_number === 'number' && Number.isFinite(meta.page_number)
+                    ? meta.page_number
+                    : null;
+                const expandedRange =
+                  meta?.neighbor_expanded === true &&
+                  Array.isArray(meta?.expanded_chunk_range) &&
+                  meta.expanded_chunk_range.length === 2
+                    ? (meta.expanded_chunk_range as [number, number])
+                    : null;
 
                 return (
                   <div
@@ -437,6 +460,46 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                         </button>
                       </div>
                     </div>
+                    {(isFicha || sectionHeading || pageNumber !== null || expandedRange) && (
+                      <div
+                        data-testid="source-metadata-pills"
+                        className="flex flex-wrap items-center gap-1.5 text-[10px]"
+                      >
+                        {isFicha && (
+                          <span
+                            data-testid="source-ficha-badge"
+                            className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/70 text-amber-300 font-medium"
+                          >
+                            Document Sheet
+                          </span>
+                        )}
+                        {sectionHeading && (
+                          <span
+                            data-testid="source-section-badge"
+                            className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300 truncate max-w-[260px]"
+                            title={sectionHeading}
+                          >
+                            {sectionHeading}
+                          </span>
+                        )}
+                        {pageNumber !== null && (
+                          <span
+                            data-testid="source-page-badge"
+                            className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 font-mono"
+                          >
+                            Page {pageNumber}
+                          </span>
+                        )}
+                        {expandedRange && (
+                          <span
+                            data-testid="source-window-badge"
+                            className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-800/70 text-indigo-300 font-mono"
+                          >
+                            Window #{expandedRange[0]}–#{expandedRange[1]}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
                       {source.content}
                     </p>
@@ -516,8 +579,14 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                                     : 'border-slate-800 bg-slate-950/70'
                                 }`}
                               >
-                                <div className="text-[10px] font-mono text-indigo-300 mb-0.5">
-                                  Chunk #{chunk.chunk_index}
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-indigo-300 mb-0.5">
+                                  <span>Chunk #{chunk.chunk_index}</span>
+                                  {(chunk.chunk_index === 0 ||
+                                    chunk.metadata_json?.chunk_type === 'document_ficha') && (
+                                    <span className="px-1 py-0.2 rounded bg-amber-950/70 border border-amber-700/70 text-amber-300 font-sans">
+                                      Document Sheet
+                                    </span>
+                                  )}
                                 </div>
                                 <pre className="whitespace-pre-wrap break-words font-mono text-[11px] text-slate-200">
                                   {chunk.content}

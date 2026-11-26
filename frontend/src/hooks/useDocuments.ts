@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError } from '../api/client';
+import { ApiError, isAbortError } from '../api/client';
 import {
   deleteDocument as apiDeleteDocument,
   fetchDocumentChunks as apiFetchDocumentChunks,
@@ -9,6 +9,7 @@ import {
 import type {
   DocumentChunksResponse,
   DocumentItem,
+  DuplicateConflictState,
   UploadProgressState,
 } from '../types/document';
 
@@ -64,24 +65,21 @@ function toErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
-  if (signal?.aborted) {
-    return true;
-  }
-  return err instanceof DOMException && err.name === 'AbortError';
-}
-
 export function useDocuments(workspaceId: string) {
   const [prevWorkspaceId, setPrevWorkspaceId] = useState<string>(workspaceId);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(workspaceId));
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [duplicateConflict, setDuplicateConflict] = useState<DuplicateConflictState | null>(
+    null,
+  );
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
   const [deletedDocumentIds, setDeletedDocumentIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
   const [inspectedDocumentId, setInspectedDocumentId] = useState<string | null>(null);
+  const [highlightedChunkIndex, setHighlightedChunkIndex] = useState<number | null>(null);
   const [chunksData, setChunksData] = useState<DocumentChunksResponse | null>(null);
   const [isLoadingChunks, setIsLoadingChunks] = useState<boolean>(false);
   const [chunksError, setChunksError] = useState<string | null>(null);
@@ -114,7 +112,9 @@ export function useDocuments(workspaceId: string) {
     setDeletingDocumentId(null);
     setDeletedDocumentIds(new Set());
     setError(null);
+    setDuplicateConflict(null);
     setInspectedDocumentId(null);
+    setHighlightedChunkIndex(null);
     setChunksData(null);
     setIsLoadingChunks(false);
     setChunksError(null);
@@ -243,33 +243,20 @@ export function useDocuments(workspaceId: string) {
     };
   }, [workspaceId]);
 
-  const uploadFiles = useCallback(
-    async (files: File[]): Promise<DocumentItem[]> => {
+  const executeUpload = useCallback(
+    async (
+      valid: File[],
+      priorValidationErrors: string[],
+      onDuplicate: 'reject' | 'replace' = 'reject',
+    ): Promise<DocumentItem[]> => {
       const targetWorkspaceId = workspaceId;
-      if (!targetWorkspaceId) {
-        if (isMountedRef.current) {
-          setError('Please select a workspace before uploading documents.');
-        }
-        return [];
-      }
-      if (files.length === 0) {
-        return [];
-      }
-
-      const { valid, errors } = validateDocumentFiles(files);
-      if (valid.length === 0) {
-        if (isMountedRef.current) {
-          setError(errors.join(' '));
-        }
-        return [];
-      }
-
       uploadAbortRef.current?.abort();
       const controller = new AbortController();
       uploadAbortRef.current = controller;
 
       setIsUploading(true);
-      setError(errors.length > 0 ? errors.join(' ') : null);
+      setDuplicateConflict(null);
+      setError(priorValidationErrors.length > 0 ? priorValidationErrors.join(' ') : null);
       setUploadProgress({
         overallProgress: 25,
         items: valid.map((f) => ({
@@ -281,11 +268,12 @@ export function useDocuments(workspaceId: string) {
       });
 
       try {
-        const uploaded = await apiUploadDocuments(
-          targetWorkspaceId,
-          valid,
-          controller.signal,
-        );
+        const uploaded =
+          onDuplicate === 'replace'
+            ? await apiUploadDocuments(targetWorkspaceId, valid, controller.signal, {
+                onDuplicate: 'replace',
+              })
+            : await apiUploadDocuments(targetWorkspaceId, valid, controller.signal);
         if (
           !isMountedRef.current ||
           controller.signal.aborted ||
@@ -313,7 +301,19 @@ export function useDocuments(workspaceId: string) {
           return [];
         }
         const message = toErrorMessage(err, 'Failed to upload documents.');
-        setError(errors.length > 0 ? `${errors.join(' ')} ${message}` : message);
+        if (err instanceof ApiError && err.status === 409) {
+          setDuplicateConflict({
+            files: valid,
+            existingDocumentId: err.existingDocumentId,
+            existingFilename: err.existingFilename,
+            message,
+          });
+        }
+        setError(
+          priorValidationErrors.length > 0
+            ? `${priorValidationErrors.join(' ')} ${message}`
+            : message,
+        );
         setUploadProgress({
           overallProgress: 0,
           items: valid.map((f) => ({
@@ -340,6 +340,44 @@ export function useDocuments(workspaceId: string) {
     },
     [workspaceId, refreshDocuments],
   );
+
+  const uploadFiles = useCallback(
+    async (files: File[]): Promise<DocumentItem[]> => {
+      const targetWorkspaceId = workspaceId;
+      if (!targetWorkspaceId) {
+        if (isMountedRef.current) {
+          setError('Please select a workspace before uploading documents.');
+        }
+        return [];
+      }
+      if (files.length === 0) {
+        return [];
+      }
+
+      const { valid, errors } = validateDocumentFiles(files);
+      if (valid.length === 0) {
+        if (isMountedRef.current) {
+          setError(errors.join(' '));
+        }
+        return [];
+      }
+
+      return executeUpload(valid, errors, 'reject');
+    },
+    [workspaceId, executeUpload],
+  );
+
+  const replaceDuplicateUpload = useCallback(async (): Promise<DocumentItem[]> => {
+    if (!workspaceId || !duplicateConflict || duplicateConflict.files.length === 0) {
+      return [];
+    }
+    return executeUpload(duplicateConflict.files, [], 'replace');
+  }, [workspaceId, duplicateConflict, executeUpload]);
+
+  const dismissDuplicateConflict = useCallback(() => {
+    setDuplicateConflict(null);
+    setError(null);
+  }, []);
 
   const removeDocument = useCallback(
     async (documentId: string): Promise<boolean> => {
@@ -376,6 +414,7 @@ export function useDocuments(workspaceId: string) {
           chunkAbortRef.current?.abort();
           chunkAbortRef.current = null;
           setInspectedDocumentId(null);
+          setHighlightedChunkIndex(null);
           setChunksData(null);
           setChunksError(null);
           setIsLoadingChunks(false);
@@ -413,6 +452,7 @@ export function useDocuments(workspaceId: string) {
       documentId: string,
       limit = DEFAULT_CHUNK_PAGE_SIZE,
       offset = 0,
+      preserveHighlight = false,
     ): Promise<void> => {
       const seq = ++chunkSeqRef.current;
       chunkAbortRef.current?.abort();
@@ -420,6 +460,9 @@ export function useDocuments(workspaceId: string) {
       chunkAbortRef.current = controller;
 
       setInspectedDocumentId(documentId);
+      if (!preserveHighlight) {
+        setHighlightedChunkIndex(null);
+      }
       setIsLoadingChunks(true);
       setChunksError(null);
 
@@ -463,12 +506,27 @@ export function useDocuments(workspaceId: string) {
   const inspectCitation = useCallback(
     async (
       documentId: string,
-      limit = DEFAULT_CHUNK_PAGE_SIZE,
-      offset = 0,
+      limitOrOptions:
+        | number
+        | { limit?: number; targetChunkIndex?: number | null } = DEFAULT_CHUNK_PAGE_SIZE,
+      offsetArg = 0,
     ): Promise<'found' | 'not_found' | 'aborted'> => {
       if (!documentId || deletedDocumentIds.has(documentId)) {
         return 'not_found';
       }
+
+      const limit =
+        typeof limitOrOptions === 'number'
+          ? limitOrOptions
+          : (limitOrOptions.limit ?? DEFAULT_CHUNK_PAGE_SIZE);
+      const targetChunkIndex =
+        typeof limitOrOptions === 'object' && limitOrOptions !== null
+          ? (limitOrOptions.targetChunkIndex ?? null)
+          : null;
+      const resolvedOffset =
+        targetChunkIndex !== null && targetChunkIndex >= 0
+          ? Math.floor(targetChunkIndex / limit) * limit
+          : offsetArg;
 
       const seq = ++chunkSeqRef.current;
       chunkAbortRef.current?.abort();
@@ -479,7 +537,7 @@ export function useDocuments(workspaceId: string) {
         const response = await apiFetchDocumentChunks(
           documentId,
           limit,
-          offset,
+          resolvedOffset,
           controller.signal,
         );
         if (
@@ -490,6 +548,7 @@ export function useDocuments(workspaceId: string) {
           return 'aborted';
         }
         setInspectedDocumentId(documentId);
+        setHighlightedChunkIndex(targetChunkIndex);
         setChunksData(response);
         setChunksError(null);
         setIsLoadingChunks(false);
@@ -526,6 +585,7 @@ export function useDocuments(workspaceId: string) {
       return;
     }
     setInspectedDocumentId(null);
+    setHighlightedChunkIndex(null);
     setChunksData(null);
     setChunksError(null);
     setIsLoadingChunks(false);
@@ -533,6 +593,7 @@ export function useDocuments(workspaceId: string) {
 
   const clearError = useCallback(() => {
     setError(null);
+    setDuplicateConflict(null);
   }, []);
 
   const clearChunksError = useCallback(() => {
@@ -544,15 +605,19 @@ export function useDocuments(workspaceId: string) {
     isLoading,
     isUploading,
     uploadProgress,
+    duplicateConflict,
     deletingDocumentId,
     deletedDocumentIds,
     error,
     inspectedDocumentId,
+    highlightedChunkIndex,
     chunksData,
     isLoadingChunks,
     chunksError,
     refreshDocuments,
     uploadFiles,
+    replaceDuplicateUpload,
+    dismissDuplicateConflict,
     removeDocument,
     inspectChunks,
     inspectCitation,
