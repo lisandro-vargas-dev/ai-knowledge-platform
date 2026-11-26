@@ -1,6 +1,6 @@
 # AI Knowledge Platform
 
-Enterprise-ready full-stack Retrieval-Augmented Generation (RAG) platform featuring multi-tenant workspace isolation, JWT authentication and RBAC, hybrid semantic + BM25 lexical search with Reciprocal Rank Fusion (RRF), real-time Server-Sent Events (SSE) streaming, persistent multi-turn conversation memory, pipeline telemetry, and multi-stage Docker Compose orchestration.
+Enterprise-ready full-stack Retrieval-Augmented Generation (RAG) platform featuring multi-tenant workspace isolation, JWT authentication and RBAC, an OP RAG retrieval pipeline (selective hybrid query planning, batched multi-query embeddings, Reciprocal Rank Fusion + multi-signal reranking, calibrated relevance floors, `Chunk #0` Document Sheet injection, and `±1` neighbor window expansion), real-time Server-Sent Events (SSE) streaming with citation validation, persistent multi-turn conversation memory, and multi-stage Docker Compose orchestration.
 
 ---
 
@@ -11,9 +11,9 @@ Enterprise-ready full-stack Retrieval-Augmented Generation (RAG) platform featur
 | **Frontend** | React 19, TypeScript 7, Vite 8, Tailwind CSS v4, `lucide-react`, `react-markdown`, `oxlint`, Vitest + Testing Library |
 | **Reverse Proxy** | Nginx (`nginx:alpine`) with SPA history fallback, static immutable caching, security headers, and SSE anti-buffering |
 | **Backend API** | Python 3.11, FastAPI, Uvicorn (multi-worker), Pydantic v2, `pydantic-settings`, `httpx` |
-| **Persistence & Vector Engine** | PostgreSQL 16, `pgvector` (HNSW cosine index), SQLAlchemy 2.0 Async (`asyncpg`), Alembic migrations, `aiosqlite` (isolated test fallback) |
-| **Retrieval & AI** | OpenAI-compatible SDK (OpenAI / OpenRouter / Ollama), batched embeddings (`text-embedding-3-small`, 1536d), BM25 lexical scoring, Reciprocal Rank Fusion (RRF), recursive chunking, `pypdf` |
-| **Security & Auth** | Salted PBKDF2-HMAC-SHA256 password hashing, HS256 JWT bearer authentication, RBAC (`admin` / `user`), strict tenant isolation |
+| **Persistence & Vector Engine** | PostgreSQL 16, `pgvector` (HNSW cosine index), GIN `tsvector` FTS index, SQLAlchemy 2.0 Async (`asyncpg`), Alembic migrations (`0001`–`0007`), `aiosqlite` (isolated test fallback) |
+| **Retrieval & AI** | OpenAI-compatible SDK (OpenAI / OpenRouter / Ollama), batched embeddings (`text-embedding-3-small`, 1536d), Selective Hybrid Query Planner (`0 ms` heuristic + bounded `3.0s` LLM), NFKD bilingual BM25 (`es`/`en`), RRF + multi-signal reranking, `1000/150` section-aware chunking, single-pass `pypdf` |
+| **Security & Auth** | Offloaded `scrypt` password hashing, HS256 JWT bearer authentication (enforced `>=32`-char secret in production), RBAC (`admin` / `user`), strict tenant isolation (`ALLOW_LEGACY_UNOWNED_ACCESS=false`) |
 | **Packaging & Ops** | Multi-stage Dockerfiles (non-root backend user `appuser`), Docker Compose (`pgvector/pgvector:pg16`), active `/health` diagnostics, PowerShell launcher (`start-dev.ps1`) |
 
 ---
@@ -86,22 +86,22 @@ Enterprise-ready full-stack Retrieval-Augmented Generation (RAG) platform featur
 ai-knowledge-platform/
 ├── backend/
 │   ├── alembic/
-│   │   ├── versions/                  # Schema migrations (0001 through 0006)
+│   │   ├── versions/                  # Schema migrations (0001 through 0007)
 │   │   └── env.py                     # Async Alembic migration runner wired to Settings
 │   ├── app/
-│   │   ├── core/security.py           # PBKDF2 password hashing & HS256 JWT helpers
+│   │   ├── core/security.py           # Scrypt/legacy password hashing & HS256 JWT helpers
 │   │   ├── db/                        # Declarative Base & AsyncSession lifecycle
 │   │   ├── models/                    # User, Workspace, Document, DocumentChunk, Conversation, ChatMessage
 │   │   ├── routers/                   # health, auth, workspaces, documents, search, rag, conversations
 │   │   ├── schemas/                   # Typed Pydantic v2 request/response contracts
-│   │   ├── services/                  # Ingestion, chunking, embeddings, hybrid/vector/BM25 search, RRF, RAG, auth
+│   │   ├── services/                  # Ingestion, chunking, embeddings, query planner, hybrid/vector/BM25 search, RRF/rerank, RAG, auth
 │   │   ├── chat_service.py            # Direct & streaming LLM completion orchestration
 │   │   ├── config.py                  # pydantic-settings configuration
 │   │   ├── dependencies.py            # JWT bearer auth & tenant ownership guards
 │   │   ├── exceptions.py              # Domain LLM exception hierarchy
 │   │   ├── llm_client.py              # Async OpenAI-compatible client wrapper
 │   │   └── main.py                    # FastAPI app v1.0.0, lifespan, CORS, routers, error handlers
-│   ├── tests/                         # Automated pytest suite (in-memory SQLite + mocked LLM/embeddings)
+│   ├── tests/                         # Automated pytest suite + tests/evals/ 8-scenario OP RAG suite
 │   ├── .dockerignore
 │   ├── .env.example
 │   ├── alembic.ini
@@ -229,8 +229,10 @@ Run the interactive launcher (or pass `-Mode local` directly):
 | `OPENAI_MAX_RETRIES` | `2` | Maximum automatic retries on transient errors (`0`–`10`) |
 | `OPENAI_MAX_TOKENS` | `1024` | Default generation `max_tokens` (`1`–`128000`) |
 | `OPENAI_TEMPERATURE` | `0.7` | Default sampling temperature (`0.0`–`2.0`) |
+| `EMBEDDING_PROVIDER` | `auto` | Embedding provider mode (`auto`, `openai`, or `mock`) |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Model identifier for chunk and query embeddings |
 | `EMBEDDING_DIMENSIONS` | `1536` | Vector dimensionality (must match `document_chunks.embedding` schema) |
+| `EMBEDDING_BATCH_SIZE` | `32` | Maximum chunk texts per embeddings API call (`1`–`512`) |
 | `CHAT_MEMORY_WINDOW_SIZE` | `10` | Maximum recent historical turns included in multi-turn RAG prompts (`1`–`100`) |
 | `CHAT_MEMORY_MAX_TOKENS` | `2000` | Estimated token budget for historical conversation context |
 | `HYBRID_SEARCH_ENABLED` | `true` | Enables hybrid dense + BM25 search pipeline |
@@ -238,9 +240,17 @@ Run the interactive launcher (or pass `-Mode local` directly):
 | `RRF_K` | `60` | Smoothing constant $k$ for Reciprocal Rank Fusion |
 | `DENSE_WEIGHT` | `0.7` | Weight applied to dense vector rankings in RRF |
 | `LEXICAL_WEIGHT` | `0.3` | Weight applied to BM25 lexical rankings in RRF |
-| `JWT_SECRET_KEY` | `dev-insecure-secret-key-change-in-prod-0987654321` | HMAC signing secret (minimum 16 chars; **must override in production**) |
+| `RAG_LLM_PLANNER_MODE` | `auto` | Selective query planner mode (`auto`, `always`, `off`) |
+| `RAG_PLANNER_TIMEOUT_SECONDS` | `3.0` | Timeout in seconds before falling back to `0 ms` heuristic plan (`0.5`–`30.0`) |
+| `RAG_LLM_RERANKER_ENABLED` | `false` | Enables optional listwise LLM reranking on top local candidates |
+| `RAG_MIN_DENSE_SIMILARITY` | `0.22` | Calibrated dense similarity floor active outside mock mode (`0.0`–`1.0`) |
+| `RAG_MIN_LEXICAL_SCORE` | `0.40` | Calibrated BM25 lexical score floor active outside mock mode |
+| `RAG_MAX_CONTEXT_TOKENS` | `6000` | Maximum estimated token budget for packed RAG source context |
+| `RAG_NEIGHBOR_EXPAND_TOP_N` | `4` | Maximum number of top retrieved body chunks expanded with `±1` neighbors |
+| `JWT_SECRET_KEY` | `dev-insecure-secret-key-change-in-prod-0987654321` | HMAC signing secret (startup fails in `production` if weak, default, or `<32` chars) |
 | `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | Access token lifetime in minutes (default 24 hours) |
+| `ALLOW_LEGACY_UNOWNED_ACCESS` | `false` | Disallows non-admin access to legacy `owner_id IS NULL` rows by default |
 
 ### Frontend (`frontend/.env`)
 
@@ -307,18 +317,18 @@ Returned on timeout, operational error, or connection refusal with sanitized err
 
 ## Testing & Quality Assurance
 
-All automated suites run completely offline with zero live external API calls (using isolated in-memory SQLite fixtures, mocked LLM/embedding providers, and mocked `fetch` streams).
+All automated suites run completely offline with zero live external API calls (using isolated in-memory SQLite fixtures, mocked LLM/embedding providers, and mocked `fetch` streams). For full audit resolution traceability and OP RAG evaluation metrics, see [CHANGELOG_AUDIT.md](CHANGELOG_AUDIT.md).
 
 ```powershell
-# 1. Run all backend tests (pytest)
+# 1. Run all backend unit, integration, and 8-scenario OP RAG eval tests (pytest)
 .\backend\.venv\Scripts\python.exe -m pytest -v backend/tests
 
 # 2. Run all frontend tests (Vitest + Testing Library)
-npm --prefix frontend test
+cd frontend; npx vitest run
 
 # 3. Lint frontend codebase (oxlint)
-npm --prefix frontend run lint
+cd frontend; npx oxlint
 
 # 4. Type-check and build frontend production bundle
-npm --prefix frontend run build
+cd frontend; npx tsc -b; npm run build
 ```
