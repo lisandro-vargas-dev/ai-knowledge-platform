@@ -62,6 +62,7 @@ export default function App() {
 
   const selectedWorkspaceIdRef = useRef(selectedWorkspaceId);
   const wasAuthenticatedRef = useRef(isAuthenticated);
+  const hasLoadedAuthenticatedDataRef = useRef(false);
 
   const {
     documents,
@@ -124,8 +125,13 @@ export default function App() {
 
   useEffect(() => {
     if (healthStatus === 'online' && isAuthenticated) {
-      void refreshWorkspaces();
-      void refreshConversations(selectedWorkspaceIdRef.current || undefined);
+      if (!hasLoadedAuthenticatedDataRef.current) {
+        hasLoadedAuthenticatedDataRef.current = true;
+        void refreshWorkspaces();
+        void refreshConversations(selectedWorkspaceIdRef.current || undefined);
+      }
+    } else if (!isAuthenticated) {
+      hasLoadedAuthenticatedDataRef.current = false;
     }
   }, [healthStatus, isAuthenticated, refreshWorkspaces, refreshConversations]);
 

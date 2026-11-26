@@ -110,6 +110,13 @@ describe('AI Knowledge Platform Frontend — Integration', () => {
       expect(screen.getByText('Backend Offline')).toBeInTheDocument();
     });
     expect(apiClient.checkHealth).toHaveBeenCalledTimes(2);
+    // Health refresh recovery back to online does not redundantly refetch workspaces
+    vi.mocked(apiClient.checkHealth).mockResolvedValueOnce({ status: 'ok' });
+    await userEvent.click(refreshButton);
+    await waitFor(() => {
+      expect(screen.getByText('Backend Online')).toBeInTheDocument();
+    });
+    expect(apiClient.listWorkspaces).toHaveBeenCalledTimes(1);
   });
 
   it('displays "Backend Online" when /health returns "healthy" diagnostic payload', async () => {
