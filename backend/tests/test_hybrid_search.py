@@ -516,3 +516,173 @@ class TestHybridSearchAPIEndpoint:
         assert hyb_res.status_code == 200
         hyb_ids = {item["chunk_id"] for item in hyb_res.json()["results"]}
         assert str(chunk_null.id) in hyb_ids
+
+
+from unittest.mock import AsyncMock as _HSAsyncMock
+
+from app.config import Settings as _HSSettings
+from app.services.hybrid_search_service import HybridSearchService as _HybridSearchService
+from app.services.vector_search_service import VectorSearchService as _VectorSearchService
+
+
+class TestMultiQueryHybridAndRelevanceFloor:
+    """Tests for OP RAG batched multi-query retrieval and calibrated relevance floors."""
+
+    async def test_search_multi_with_metrics_batches_sub_query_embeddings(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = Workspace(name="Batched MultiQuery WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc_a = Document(
+            workspace_id=ws.id,
+            filename="finance.txt",
+            file_type="txt",
+            status="indexed",
+        )
+        doc_b = Document(
+            workspace_id=ws.id,
+            filename="operations.txt",
+            file_type="txt",
+            status="indexed",
+        )
+        db_session.add_all([doc_a, doc_b])
+        await db_session.flush()
+
+        vec_finance = [1.0, 0.0] + [0.0] * 1534
+        vec_ops = [0.0, 1.0] + [0.0] * 1534
+        c1 = DocumentChunk(
+            document_id=doc_a.id,
+            chunk_index=1,
+            content="Quarterly finance revenue grew 18%.",
+            char_count=35,
+            token_count=6,
+            embedding=vec_finance,
+        )
+        c2 = DocumentChunk(
+            document_id=doc_b.id,
+            chunk_index=1,
+            content="Factory operations uptime reached 99.4%.",
+            char_count=40,
+            token_count=6,
+            embedding=vec_ops,
+        )
+        db_session.add_all([c1, c2])
+        await db_session.commit()
+
+        mock_embed = _HSAsyncMock()
+        mock_embed.generate_embeddings.return_value = [vec_finance, vec_ops]
+
+        settings = _HSSettings(
+            openai_api_key="mock-key",
+            embedding_provider="mock",
+            rag_min_dense_similarity=0.22,
+            rag_min_lexical_score=0.40,
+        )
+        vss = _VectorSearchService(embedding_service=mock_embed)
+        hs = _HybridSearchService(vector_search_service=vss, settings=settings)
+
+        results, metrics = await hs.search_multi_with_metrics(
+            workspace_id=ws.id,
+            queries=["Quarterly finance revenue", "Factory operations uptime"],
+            primary_query="Quarterly finance revenue and Factory operations uptime",
+            top_k=5,
+            search_mode="hybrid",
+            session=db_session,
+        )
+
+        # Single batched generate_embeddings call for both sub-queries
+        mock_embed.generate_embeddings.assert_awaited_once_with(
+            ["Quarterly finance revenue", "Factory operations uptime"]
+        )
+        returned_ids = {r["chunk_id"] for r in results}
+        assert returned_ids == {c1.id, c2.id}
+        assert metrics["candidates_retrieved"] == 2
+        assert metrics["reranked_count"] == 2
+
+    async def test_calibrated_relevance_floor_rejects_noise_and_bypasses_in_mock_mode(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = Workspace(name="Relevance Floor WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = Document(
+            workspace_id=ws.id,
+            filename="geology.txt",
+            file_type="txt",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        doc_vec = [1.0, 0.0] + [0.0] * 1534
+        low_chunk = DocumentChunk(
+            document_id=doc.id,
+            chunk_index=1,
+            content="Basalt volcanic formations in northern ridges.",
+            char_count=46,
+            token_count=7,
+            embedding=doc_vec,
+        )
+        db_session.add(low_chunk)
+        await db_session.commit()
+
+        # Vector with cos similarity ~0.10 (< 0.22 floor) and unrelated lexical tokens (< 0.40)
+        off_topic_vec = [0.10, 0.99] + [0.0] * 1534
+        mock_embed = _HSAsyncMock()
+        mock_embed.generate_embeddings.return_value = [off_topic_vec]
+        mock_embed.generate_embedding.return_value = off_topic_vec
+
+        vss = _VectorSearchService(embedding_service=mock_embed)
+
+        # Active production floor rejects low dense & low lexical noise
+        strict_settings = _HSSettings(
+            openai_api_key="sk-real-prod-key",
+            embedding_provider="openai",
+            rag_min_dense_similarity=0.22,
+            rag_min_lexical_score=0.40,
+        )
+        strict_hs = _HybridSearchService(vector_search_service=vss, settings=strict_settings)
+        strict_results, strict_metrics = await strict_hs.search_multi_with_metrics(
+            workspace_id=ws.id,
+            queries=["quantum computing cryptography", "post-quantum lattice"],
+            top_k=5,
+            search_mode="hybrid",
+            session=db_session,
+        )
+        assert strict_results == []
+        assert strict_metrics["chunks_retrieved"] == 0
+
+        # Passing EITHER dense >= 0.22 OR lexical >= 0.40 admits the candidate
+        mid_vec = [0.35, 0.93] + [0.0] * 1534
+        mock_embed.generate_embeddings.return_value = [mid_vec]
+        mock_embed.generate_embedding.return_value = mid_vec
+        admitted_results, _ = await strict_hs.search_multi_with_metrics(
+            workspace_id=ws.id,
+            queries=["northern ridges", "geology overview"],
+            top_k=5,
+            search_mode="hybrid",
+            session=db_session,
+        )
+        assert len(admitted_results) == 1
+
+        # Mock mode bypasses the calibrated relevance floor so deterministic mock tests never get starved
+        mock_embed.generate_embeddings.return_value = [off_topic_vec]
+        mock_embed.generate_embedding.return_value = off_topic_vec
+        mock_settings = _HSSettings(
+            openai_api_key="mock-key",
+            embedding_provider="mock",
+            rag_min_dense_similarity=0.22,
+            rag_min_lexical_score=0.40,
+        )
+        mock_hs = _HybridSearchService(vector_search_service=vss, settings=mock_settings)
+        mock_results, _ = await mock_hs.search_multi_with_metrics(
+            workspace_id=ws.id,
+            queries=["unrelated token query", "another orthogonal clause"],
+            top_k=5,
+            search_mode="hybrid",
+            session=db_session,
+        )
+        assert len(mock_results) == 1

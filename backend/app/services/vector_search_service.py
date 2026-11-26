@@ -128,6 +128,8 @@ class VectorSearchService:
         query_text: str,
         top_k: int = 5,
         score_threshold: float = 0.0,
+        *,
+        query_vector: list[float] | None = None,
     ) -> list[SearchResult]:
         """Execute scoped vector similarity search within a workspace."""
         workspace = await session.get(Workspace, workspace_id)
@@ -137,10 +139,13 @@ class VectorSearchService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        if top_k <= 0 or not query_text or not query_text.strip():
+        if top_k <= 0 or (
+            query_vector is None and (not query_text or not query_text.strip())
+        ):
             return []
 
-        query_vector = await self.embedding_service.generate_embedding(query_text)
+        if query_vector is None:
+            query_vector = await self.embedding_service.generate_embedding(query_text)
 
         dialect_name = session.get_bind().dialect.name
         is_postgres = dialect_name == "postgresql"

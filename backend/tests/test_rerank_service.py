@@ -161,3 +161,202 @@ class TestRerankServiceRRF:
             reranker.fuse_rankings([], [], dense_weight=-0.5)
         with pytest.raises(ValueError, match="weights"):
             reranker.fuse_rankings([], [], lexical_weight=-0.1)
+
+
+import asyncio
+import json as _json
+import uuid as _uuid
+from types import SimpleNamespace as _SimpleNamespace
+from unittest.mock import AsyncMock as _AsyncMock
+
+
+def _make_rerank_candidate(
+    *,
+    doc_id: _uuid.UUID,
+    doc_name: str,
+    chunk_index: int,
+    content: str,
+    combined_score: float = 0.02,
+    normalized_score: float = 0.70,
+    dense_score: float | None = 0.65,
+    lexical_score: float | None = 0.60,
+    match_type: str = "hybrid",
+    matched_sub_queries: list[int] | None = None,
+    title: str = "",
+    section_heading: str = "",
+) -> dict[str, object]:
+    return {
+        "chunk_id": _uuid.uuid4(),
+        "document_id": doc_id,
+        "document_name": doc_name,
+        "chunk_index": chunk_index,
+        "content": content,
+        "metadata_json": {
+            "title": title or doc_name,
+            "section_heading": section_heading,
+        },
+        "similarity_score": normalized_score,
+        "combined_score": combined_score,
+        "normalized_score": normalized_score,
+        "dense_score": dense_score,
+        "lexical_score": lexical_score,
+        "dense_rank": 1,
+        "lexical_rank": 1 if match_type == "hybrid" else None,
+        "match_type": match_type,
+        "matched_sub_queries": matched_sub_queries or [0],
+    }
+
+
+class TestMultiQueryAndSecondStageRerank:
+    """Tests for multi-query RRF fusion and multi-signal second-stage reranking."""
+
+    def test_fuse_multi_rankings_deduplicates_and_tracks_matched_sub_queries(self) -> None:
+        service = RerankService()
+        doc_id = _uuid.uuid4()
+        shared_chunk = _SimpleNamespace(id=_uuid.uuid4(), document_id=doc_id, chunk_index=1, content="Shared evidence")
+        chunk_a = _SimpleNamespace(id=_uuid.uuid4(), document_id=doc_id, chunk_index=2, content="Subquery 0 only")
+        chunk_b = _SimpleNamespace(id=_uuid.uuid4(), document_id=doc_id, chunk_index=3, content="Subquery 1 only")
+
+        rankings = [
+            (0, 1.0, [(chunk_a, 0.90), (shared_chunk, 0.72)], [(shared_chunk, 1.4)]),
+            (1, 0.9, [(shared_chunk, 0.85), (chunk_b, 0.80)], [(chunk_b, 1.2)]),
+        ]
+
+        fused = service.fuse_multi_rankings(rankings, k=60, top_k=10)
+        by_id = {entry["chunk_id"]: entry for entry in fused}
+
+        assert len(fused) == 3
+        assert by_id[shared_chunk.id]["matched_sub_queries"] == [0, 1]
+        assert by_id[shared_chunk.id]["dense_score"] == 0.85
+        assert by_id[shared_chunk.id]["dense_rank"] == 1
+        assert by_id[shared_chunk.id]["match_type"] == "hybrid"
+        # Shared evidence appearing across both sub-queries ranks #1
+        assert fused[0]["chunk_id"] == shared_chunk.id
+
+    def test_rerank_boosts_chapter_marker_and_exact_phrase_over_generic_rrf(self) -> None:
+        service = RerankService()
+        doc_id = _uuid.uuid4()
+
+        generic = _make_rerank_candidate(
+            doc_id=doc_id,
+            doc_name="Manual.pdf",
+            chunk_index=1,
+            content="General overview mentioning architecture concepts briefly.",
+            combined_score=0.025,
+            normalized_score=0.80,
+            dense_score=0.70,
+            match_type="semantic",
+            section_heading="Introduction",
+        )
+        exact_target = _make_rerank_candidate(
+            doc_id=doc_id,
+            doc_name="Manual.pdf",
+            chunk_index=2,
+            content='In Capítulo 2 we define the "zero trust perimeter" standard.',
+            combined_score=0.024,
+            normalized_score=0.78,
+            dense_score=0.74,
+            match_type="hybrid",
+            section_heading="Capítulo 2 Zero Trust",
+        )
+
+        reranked = asyncio.run(
+            service.rerank(
+                [generic, exact_target],
+                query='What does Capítulo 2 say about "zero trust perimeter"?',
+                top_k=2,
+            )
+        )
+
+        assert reranked[0]["chunk_id"] == exact_target["chunk_id"]
+        assert reranked[0]["rerank_score"] > reranked[1]["rerank_score"]
+
+    def test_rerank_applies_document_diversity_and_sub_query_coverage(self) -> None:
+        service = RerankService()
+        doc_a = _uuid.uuid4()
+        doc_b = _uuid.uuid4()
+
+        a1 = _make_rerank_candidate(
+            doc_id=doc_a,
+            doc_name="DocA.pdf",
+            chunk_index=1,
+            content="Alpha details for part one.",
+            combined_score=0.030,
+            normalized_score=0.95,
+            dense_score=0.85,
+            matched_sub_queries=[0],
+        )
+        a2 = _make_rerank_candidate(
+            doc_id=doc_a,
+            doc_name="DocA.pdf",
+            chunk_index=2,
+            content="More Alpha details for part one.",
+            combined_score=0.029,
+            normalized_score=0.92,
+            dense_score=0.82,
+            matched_sub_queries=[0],
+        )
+        b1 = _make_rerank_candidate(
+            doc_id=doc_b,
+            doc_name="DocB.pdf",
+            chunk_index=1,
+            content="Beta comparison details for part two.",
+            combined_score=0.027,
+            normalized_score=0.88,
+            dense_score=0.80,
+            matched_sub_queries=[1],
+        )
+
+        reranked = asyncio.run(
+            service.rerank(
+                [a1, a2, b1],
+                query="Compare Alpha and Beta details",
+                sub_queries=["Alpha part one", "Beta part two"],
+                top_k=2,
+            )
+        )
+
+        selected_docs = {item["document_id"] for item in reranked}
+        assert selected_docs == {doc_a, doc_b}
+
+    def test_llm_listwise_rerank_reorders_and_falls_back_on_error(self) -> None:
+        service = RerankService()
+        doc_id = _uuid.uuid4()
+        c0 = _make_rerank_candidate(
+            doc_id=doc_id, doc_name="A.pdf", chunk_index=1, content="Candidate zero", combined_score=0.030
+        )
+        c1 = _make_rerank_candidate(
+            doc_id=doc_id, doc_name="A.pdf", chunk_index=2, content="Candidate one", combined_score=0.020
+        )
+
+        mock_llm = _AsyncMock()
+        mock_llm.create_chat_completion.return_value = _SimpleNamespace(
+            choices=[_SimpleNamespace(message=_SimpleNamespace(content=_json.dumps({"order": [1, 0]})))]
+        )
+
+        reordered = asyncio.run(
+            service.rerank(
+                [c0, c1],
+                query="Candidate test",
+                top_k=2,
+                llm_client=mock_llm,
+                llm_rerank_enabled=True,
+                allow_llm_in_tests=True,
+            )
+        )
+        assert [c["chunk_index"] for c in reordered] == [2, 1]
+
+        # Error fallback preserves local deterministic ranking
+        failing_llm = _AsyncMock()
+        failing_llm.create_chat_completion.side_effect = RuntimeError("upstream 503")
+        fallback = asyncio.run(
+            service.rerank(
+                [c0, c1],
+                query="Candidate test",
+                top_k=2,
+                llm_client=failing_llm,
+                llm_rerank_enabled=True,
+                allow_llm_in_tests=True,
+            )
+        )
+        assert [c["chunk_index"] for c in fallback] == [1, 2]

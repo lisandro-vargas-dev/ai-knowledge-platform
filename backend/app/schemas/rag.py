@@ -159,6 +159,47 @@ class RAGMetrics(BaseModel):
     search_mode: str = Field(
         ..., description="hybrid | semantic | lexical"
     )
+    query_type: str = Field(
+        default="factual",
+        description="Planner classification (factual, composite_multi_part, metadata_or_structure, global_summary_or_compare, conversational_followup)",
+    )
+    planner_mode: str = Field(
+        default="heuristic",
+        description="Query planner execution path ('heuristic' or 'llm')",
+    )
+    sub_queries: list[str] = Field(
+        default_factory=list,
+        description="Decomposed or rewritten retrieval sub-queries",
+    )
+    planning_ms: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Query planning and coreference resolution latency in ms",
+    )
+    candidates_retrieved: int = Field(
+        default=0,
+        ge=0,
+        description="Total unique candidate chunks before second-stage reranking",
+    )
+    reranked_count: int = Field(
+        default=0,
+        ge=0,
+        description="Candidates surviving relevance floor and second-stage reranking",
+    )
+    neighbor_expanded_count: int = Field(
+        default=0,
+        ge=0,
+        description="Adjacent neighbor chunks merged into context passages",
+    )
+    chunk_zero_injected: bool = Field(
+        default=False,
+        description="True when Chunk #0 Document Sheet was injected by planner rule",
+    )
+    invalid_citations_stripped: int = Field(
+        default=0,
+        ge=0,
+        description="Count of out-of-range [Source N] markers stripped by citation validator",
+    )
 
 
 class RAGResponse(BaseModel):

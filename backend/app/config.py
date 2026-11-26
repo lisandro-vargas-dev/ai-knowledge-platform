@@ -93,6 +93,10 @@ class Settings(BaseSettings):
     )
 
     # --- Embeddings ---
+    embedding_provider: Literal["auto", "openai", "mock"] = Field(
+        default="auto",
+        description="Embedding execution mode ('auto' uses mock when OPENAI_API_KEY is mock).",
+    )
     embedding_model: str = Field(
         default="text-embedding-3-small",
         description="Default model identifier for embeddings.",
@@ -154,6 +158,45 @@ class Settings(BaseSettings):
         default=0.3,
         ge=0.0,
         description="Weight for lexical BM25 search rankings in RRF.",
+    )
+
+    # --- OP RAG Query Planning, Reranking & Context Budgeting ---
+    rag_llm_planner_mode: Literal["auto", "always", "off"] = Field(
+        default="auto",
+        description="Query planner mode: 'auto' (selective LLM for complex queries), 'always', or 'off'.",
+    )
+    rag_planner_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=30.0,
+        description="Maximum timeout in seconds for the optional LLM query planner.",
+    )
+    rag_llm_reranker_enabled: bool = Field(
+        default=False,
+        description="Enable optional second-stage LLM listwise reranking over top local candidates.",
+    )
+    rag_min_dense_similarity: float = Field(
+        default=0.22,
+        ge=0.0,
+        le=1.0,
+        description="Calibrated dense cosine similarity relevance floor (active outside mock mode).",
+    )
+    rag_min_lexical_score: float = Field(
+        default=0.40,
+        ge=0.0,
+        description="Calibrated BM25 lexical score relevance floor (active outside mock mode).",
+    )
+    rag_max_context_tokens: int = Field(
+        default=6000,
+        ge=256,
+        le=128_000,
+        description="Maximum estimated token budget allocated to retrieved context passages.",
+    )
+    rag_neighbor_expand_top_n: int = Field(
+        default=4,
+        ge=0,
+        le=20,
+        description="Maximum number of top retrieved body chunks expanded with ±1 neighbor chunks.",
     )
 
     # --- Security / JWT & Multi-Tenancy ---

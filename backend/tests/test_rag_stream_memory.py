@@ -731,3 +731,203 @@ class TestRAGStreamingMemory:
         runtime_warnings = [w for w in recorded if issubclass(w.category, RuntimeWarning)]
         assert runtime_warnings == []
         assert upstream_stream.closed is True
+
+
+from collections.abc import AsyncGenerator as _SMAsyncGenerator
+from unittest.mock import MagicMock as _SMMagicMock
+from unittest.mock import patch as _SMpatch
+
+from sqlalchemy import select as _sm_select
+
+from app.models.conversation import (
+    ChatMessage as _SMChatMessageModel,
+    Conversation as _SMConversationModel,
+)
+from app.models.workspace import Workspace as _SMWorkspaceModel
+from app.schemas.chat import ChatMessage as _SMChatMessageSchema
+from app.schemas.rag import (
+    RAGMetrics as _SMRAGMetrics,
+    RAGQueryRequest as _SMRAGQueryRequest,
+    RAGSourceCitation as _SMRAGSourceCitation,
+)
+from app.services.rag_service import RAGService as _SMRAGService
+
+
+class TestOPRAGStreamingResilience:
+    """Tests for SSE citation sanitization, retry deduplication, and non-fatal DB persistence."""
+
+    async def test_stream_rag_events_sanitizes_split_citations_across_tokens(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = _SMWorkspaceModel(name="Stream Citation WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        conv = _SMConversationModel(workspace_id=ws.id, owner_id=test_user.id)
+        db_session.add(conv)
+        await db_session.flush()
+        user_msg = _SMChatMessageModel(
+            conversation_id=conv.id, role="user", content="Explain Mars"
+        )
+        db_session.add(user_msg)
+        await db_session.commit()
+
+        async def _split_citation_tokens(_req: Any) -> _SMAsyncGenerator[str, None]:
+            for tok in ["Mars is ", "red [Sou", "rce 1] and", " blue [Sou", "rce 99]."]:
+                yield tok
+
+        mock_chat = _SMMagicMock()
+        mock_chat.stream = _SMMagicMock(side_effect=_split_citation_tokens)
+        rag = _SMRAGService(chat_service=mock_chat)
+
+        source = _SMRAGSourceCitation(
+            chunk_id=uuid.uuid4(),
+            document_id=uuid.uuid4(),
+            document_name="mars.txt",
+            chunk_index=1,
+            content="Mars has red iron oxide dust.",
+            similarity_score=0.95,
+        )
+
+        # Build an async session factory bound to the same engine as db_session
+        from sqlalchemy.ext.asyncio import AsyncEngine as _AE, AsyncSession as _AS, async_sessionmaker as _asm
+
+        assert isinstance(db_session.bind, _AE)
+        factory = _asm(bind=db_session.bind, class_=_AS, expire_on_commit=False)
+
+        frames = [
+            frame
+            async for frame in rag.stream_rag_events(
+                sources=[source],
+                messages=[_SMChatMessageSchema(role="user", content="Explain Mars")],
+                request=_SMRAGQueryRequest(question="Explain Mars"),
+                conversation_id=conv.id,
+                user_prompt="Explain Mars",
+                session_factory=factory,
+            )
+        ]
+
+        parsed: list[tuple[str, dict[str, Any]]] = []
+        for frame in frames:
+            lines = [ln for ln in frame.strip().splitlines() if ln]
+            ev = lines[0].removeprefix("event: ").strip()
+            payload = json.loads(lines[1].removeprefix("data: ").strip())
+            parsed.append((ev, payload))
+
+        streamed_text = "".join(
+            p["token"] for ev, p in parsed if ev == "token"
+        )
+        assert "[Source 1]" in streamed_text
+        assert "[Source 99]" not in streamed_text
+
+        metrics_ev = next(p for ev, p in parsed if ev == "metrics")
+        metrics = _SMRAGMetrics.model_validate(metrics_ev)
+        assert metrics.invalid_citations_stripped >= 1
+        assert parsed[-1][0] == "done"
+
+        conv_id = conv.id
+        db_session.expire_all()
+        msgs = list(
+            (
+                await db_session.execute(
+                    _sm_select(_SMChatMessageModel)
+                    .where(_SMChatMessageModel.conversation_id == conv_id)
+                    .order_by(_SMChatMessageModel.created_at.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(msgs) == 2
+        assert "[Source 1]" in msgs[1].content
+        assert "[Source 99]" not in msgs[1].content
+
+    async def test_prepare_rag_stream_retry_does_not_duplicate_pending_user_message(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = _SMWorkspaceModel(name="Retry Dedup WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        conv = _SMConversationModel(workspace_id=ws.id, owner_id=test_user.id)
+        db_session.add(conv)
+        await db_session.flush()
+        db_session.add(
+            _SMChatMessageModel(
+                conversation_id=conv.id,
+                role="user",
+                content="Retry this exact prompt?",
+            )
+        )
+        await db_session.commit()
+
+        rag = _SMRAGService()
+        await rag.prepare_rag_stream_with_telemetry(
+            session=db_session,
+            workspace_id=ws.id,
+            request=_SMRAGQueryRequest(
+                question="Retry this exact prompt?",
+                conversation_id=conv.id,
+                search_mode="lexical",
+            ),
+            owner_id=test_user.id,
+        )
+
+        rows = list(
+            (
+                await db_session.execute(
+                    _sm_select(_SMChatMessageModel).where(
+                        _SMChatMessageModel.conversation_id == conv.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0].role == "user"
+        assert rows[0].content == "Retry this exact prompt?"
+
+    async def test_stream_persistence_failure_still_emits_metrics_and_done(
+        self,
+    ) -> None:
+        async def _tokens(_req: Any) -> _SMAsyncGenerator[str, None]:
+            yield "Grounded answer [Source 1]."
+
+        mock_chat = _SMMagicMock()
+        mock_chat.stream = _SMMagicMock(side_effect=_tokens)
+        rag = _SMRAGService(chat_service=mock_chat)
+
+        source = _SMRAGSourceCitation(
+            chunk_id=uuid.uuid4(),
+            document_id=uuid.uuid4(),
+            document_name="doc.txt",
+            chunk_index=1,
+            content="Grounded answer content.",
+            similarity_score=0.90,
+        )
+
+        with _SMpatch.object(
+            rag,
+            "_persist_stream_completion",
+            side_effect=RuntimeError("transient db lock"),
+        ):
+            frames = [
+                frame
+                async for frame in rag.stream_rag_events(
+                    sources=[source],
+                    messages=[_SMChatMessageSchema(role="user", content="Q?")],
+                    request=_SMRAGQueryRequest(question="Q?"),
+                    conversation_id=uuid.uuid4(),
+                    user_prompt="Q?",
+                )
+            ]
+
+        events = [
+            frame.splitlines()[0].removeprefix("event: ").strip()
+            for frame in frames
+        ]
+        assert "sources" in events
+        assert "token" in events
+        assert "error" not in events
+        assert events[-2:] == ["metrics", "done"]

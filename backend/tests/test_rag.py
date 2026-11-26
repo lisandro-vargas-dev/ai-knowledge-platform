@@ -603,3 +603,331 @@ class TestRAGStreamingEndpoint:
         assert streamed_source["match_type"] == "hybrid"
         assert streamed_source["combined_score"] > 0.0
         assert 0.0 < streamed_source["similarity_score"] <= 1.0
+
+
+from types import SimpleNamespace as _RAGSimpleNamespace
+from unittest.mock import AsyncMock as _RAGAsyncMock
+
+from app.config import Settings as _RAGSettings
+from app.models.document import Document as _DocumentModel
+from app.models.document_chunk import DocumentChunk as _DocumentChunkModel
+from app.models.workspace import Workspace as _WorkspaceModel
+from app.services.query_planner_service import QueryPlan as _QueryPlan
+from app.services.rag_service import validate_and_sanitize_citations as _validate_citations
+from app.services.vector_search_service import SearchResult as _SearchResult
+
+
+class TestOPRAGPipelineFeatures:
+    """Tests for OP RAG Chunk #0 injection, neighbor expansion, token packing, and citation validation."""
+
+    def test_validate_and_sanitize_citations_strips_out_of_range_and_preserves_valid(
+        self,
+    ) -> None:
+        raw = (
+            "Mars has volcanoes [Source 1] and ice caps [Source 99]. "
+            "See [Fuente 0] plus corroboration in [Source 2, 12]."
+        )
+        cleaned, stripped = _validate_citations(raw, max_source_index=2)
+
+        assert stripped == 3
+        assert "[Source 1]" in cleaned
+        assert "[Source 2]" in cleaned
+        assert "[Source 99]" not in cleaned
+        assert "[Fuente 0]" not in cleaned
+        assert "12" not in cleaned
+
+    async def test_inject_ficha_chunks_prepends_chunk_zero_without_evicting_body(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = _WorkspaceModel(name="Ficha Injection WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = _DocumentModel(
+            workspace_id=ws.id,
+            filename="handbook.pdf",
+            file_type="pdf",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        c0 = _DocumentChunkModel(
+            document_id=doc.id,
+            chunk_index=0,
+            content="Ficha del documento: Author: Elena Vance. Chapters: 1 Intro, 2 Governance.",
+            char_count=75,
+            token_count=15,
+            metadata_json={"chunk_type": "document_ficha", "title": "Handbook"},
+        )
+        c1 = _DocumentChunkModel(
+            document_id=doc.id,
+            chunk_index=1,
+            content="Body chunk one about governance rules.",
+            char_count=38,
+            token_count=7,
+            metadata_json={"section_heading": "1 Intro"},
+        )
+        c2 = _DocumentChunkModel(
+            document_id=doc.id,
+            chunk_index=2,
+            content="Body chunk two about auditing processes.",
+            char_count=40,
+            token_count=7,
+            metadata_json={"section_heading": "2 Governance"},
+        )
+        db_session.add_all([c0, c1, c2])
+        await db_session.commit()
+
+        rag = RAGService()
+        body_results = [
+            _SearchResult(
+                chunk_id=c1.id,
+                document_id=doc.id,
+                document_name="handbook.pdf",
+                content=c1.content,
+                similarity_score=0.82,
+                chunk_index=1,
+                metadata_json=c1.metadata_json,
+            ),
+            _SearchResult(
+                chunk_id=c2.id,
+                document_id=doc.id,
+                document_name="handbook.pdf",
+                content=c2.content,
+                similarity_score=0.79,
+                chunk_index=2,
+                metadata_json=c2.metadata_json,
+            ),
+        ]
+        plan = _QueryPlan(
+            original_question="¿Quién es la autora?",
+            rewritten_query="¿Quién es la autora?",
+            query_type="metadata_or_structure",
+            sub_queries=["¿Quién es la autora?"],
+            include_ficha=True,
+        )
+
+        updated, injected = await rag._inject_ficha_chunks(
+            session=db_session,
+            workspace_id=ws.id,
+            retrieved_chunks=body_results,
+            plan=plan,
+        )
+
+        assert injected is True
+        assert [item.chunk_index for item in updated] == [0, 1, 2]
+        assert updated[0].metadata_json is not None
+        assert updated[0].metadata_json["injected_as_ficha"] is True
+
+    async def test_expand_neighbor_windows_stitches_overlap_respects_headings_and_skips_chunk_zero(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = _WorkspaceModel(name="Neighbor Expand WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = _DocumentModel(
+            workspace_id=ws.id,
+            filename="manual.pdf",
+            file_type="pdf",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        overlap_seam = "Shared overlap seam between chunks"
+        chunks = [
+            _DocumentChunkModel(
+                document_id=doc.id,
+                chunk_index=0,
+                content="Document Sheet Ficha should never merge into Chapter 1.",
+                char_count=55,
+                token_count=10,
+                metadata_json={"chunk_type": "document_ficha", "section_heading": "Document Sheet"},
+            ),
+            _DocumentChunkModel(
+                document_id=doc.id,
+                chunk_index=1,
+                content=f"Chapter 1 beginning text. {overlap_seam}",
+                char_count=60,
+                token_count=10,
+                metadata_json={"section_heading": "Chapter 1"},
+            ),
+            _DocumentChunkModel(
+                document_id=doc.id,
+                chunk_index=2,
+                content=f"{overlap_seam} continues cleanly in the middle.",
+                char_count=70,
+                token_count=11,
+                metadata_json={"section_heading": "Chapter 1"},
+            ),
+            _DocumentChunkModel(
+                document_id=doc.id,
+                chunk_index=3,
+                content="Chapter 1 ending sentence.",
+                char_count=26,
+                token_count=5,
+                metadata_json={"section_heading": "Chapter 1"},
+            ),
+            _DocumentChunkModel(
+                document_id=doc.id,
+                chunk_index=4,
+                content="Chapter 2 unrelated heading content.",
+                char_count=36,
+                token_count=6,
+                metadata_json={"section_heading": "Chapter 2"},
+            ),
+        ]
+        db_session.add_all(chunks)
+        await db_session.commit()
+
+        rag = RAGService(settings=_RAGSettings(rag_neighbor_expand_top_n=4))
+
+        # Expanding chunk #2 merges #1 and #3, deduplicating overlap_seam cleanly
+        anchor_mid = _SearchResult(
+            chunk_id=chunks[2].id,
+            document_id=doc.id,
+            document_name="manual.pdf",
+            content=chunks[2].content,
+            similarity_score=0.90,
+            chunk_index=2,
+            metadata_json=chunks[2].metadata_json,
+        )
+        results_mid, expanded_mid, count_mid = await rag._expand_neighbor_windows(
+            session=db_session, retrieved_chunks=[anchor_mid]
+        )
+        assert count_mid == 2
+        stitched_text = expanded_mid[chunks[2].id]
+        assert stitched_text.count(overlap_seam) == 1
+        assert "Chapter 1 beginning text." in stitched_text
+        assert "Chapter 1 ending sentence." in stitched_text
+        assert results_mid[0].metadata_json["neighbor_expanded"] is True
+        assert results_mid[0].metadata_json["expanded_chunk_range"] == [1, 3]
+
+        # Expanding boundary chunks #1 and #3 must NOT merge Chunk #0 or cross into Chapter 2 (#4)
+        anchor_left = _SearchResult(
+            chunk_id=chunks[1].id,
+            document_id=doc.id,
+            document_name="manual.pdf",
+            content=chunks[1].content,
+            similarity_score=0.88,
+            chunk_index=1,
+            metadata_json=chunks[1].metadata_json,
+        )
+        anchor_right = _SearchResult(
+            chunk_id=chunks[3].id,
+            document_id=doc.id,
+            document_name="manual.pdf",
+            content=chunks[3].content,
+            similarity_score=0.85,
+            chunk_index=3,
+            metadata_json=chunks[3].metadata_json,
+        )
+        _, expanded_edges, _ = await rag._expand_neighbor_windows(
+            session=db_session, retrieved_chunks=[anchor_left, anchor_right]
+        )
+        assert "Document Sheet Ficha" not in expanded_edges[chunks[1].id]
+        assert "Chapter 2 unrelated" not in expanded_edges[chunks[3].id]
+
+    def test_pack_context_blocks_enforces_budget_and_prioritizes_ficha(self) -> None:
+        rag = RAGService(settings=_RAGSettings(rag_max_context_tokens=260))
+        doc_id = uuid.uuid4()
+        c_ficha = _SearchResult(
+            chunk_id=uuid.uuid4(),
+            document_id=doc_id,
+            document_name="guide.pdf",
+            content="Ficha: Author Dr. Vance.",
+            similarity_score=1.0,
+            chunk_index=0,
+            metadata_json={"injected_as_ficha": True, "title": "Guide"},
+        )
+        c_body1 = _SearchResult(
+            chunk_id=uuid.uuid4(),
+            document_id=doc_id,
+            document_name="guide.pdf",
+            content="Anchor body one facts.",
+            similarity_score=0.90,
+            chunk_index=1,
+        )
+        c_body2 = _SearchResult(
+            chunk_id=uuid.uuid4(),
+            document_id=doc_id,
+            document_name="guide.pdf",
+            content="Oversized body two " + ("word " * 400),
+            similarity_score=0.70,
+            chunk_index=2,
+        )
+        expanded = {c_body1.chunk_id: "Expanded huge context " + ("filler " * 400)}
+
+        packed = rag._pack_context_blocks([c_ficha, c_body1, c_body2], expanded_texts=expanded)
+        assert "Ficha: Author Dr. Vance." in packed
+        # c_body1 falls back cleanly to concise anchor instead of blowing the 260-token budget
+        assert "Anchor body one facts." in packed
+        assert "Oversized body two" not in packed
+
+    async def test_answer_question_injects_ficha_and_strips_invalid_citations(
+        self, db_session: AsyncSession, test_user: Any
+    ) -> None:
+        ws = _WorkspaceModel(name="OP RAG EndToEnd WS", owner_id=test_user.id)
+        db_session.add(ws)
+        await db_session.flush()
+
+        doc = _DocumentModel(
+            workspace_id=ws.id,
+            filename="report.pdf",
+            file_type="pdf",
+            status="indexed",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+
+        c0 = _DocumentChunkModel(
+            document_id=doc.id,
+            chunk_index=0,
+            content="Ficha del documento: Title: Annual Report. Author: Elena Vance.",
+            char_count=63,
+            token_count=12,
+            metadata_json={"chunk_type": "document_ficha", "title": "Annual Report"},
+        )
+        c1 = _DocumentChunkModel(
+            document_id=doc.id,
+            chunk_index=1,
+            content="Budget surplus reached 12 million.",
+            char_count=34,
+            token_count=6,
+            metadata_json={"section_heading": "Finance"},
+        )
+        db_session.add_all([c0, c1])
+        await db_session.commit()
+
+        from app.schemas.chat import UsageInfo as _RAGUsageInfo
+
+        mock_chat = _RAGAsyncMock()
+        mock_chat.complete.return_value = _RAGSimpleNamespace(
+            message="The author is Elena Vance [Source 1]. Phantom note [Source 99].",
+            model="gpt-4o-mini",
+            usage=_RAGUsageInfo(prompt_tokens=60, completion_tokens=14, total_tokens=74),
+        )
+        rag = RAGService(
+            chat_service=mock_chat,
+            settings=_RAGSettings(
+                openai_api_key="mock-key",
+                embedding_provider="mock",
+                hybrid_search_default_mode="lexical",
+            ),
+        )
+
+        res = await rag.answer_question(
+            session=db_session,
+            workspace_id=ws.id,
+            request=RAGQueryRequest(question="¿Quién es el autor del reporte?", search_mode="lexical"),
+        )
+
+        assert "[Source 1]" in res.answer
+        assert "[Source 99]" not in res.answer
+        assert res.metrics is not None
+        assert res.metrics.chunk_zero_injected is True
+        assert res.metrics.query_type == "metadata_or_structure"
+        assert res.metrics.invalid_citations_stripped == 1
+        assert res.sources[0].chunk_index == 0

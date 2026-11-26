@@ -49,6 +49,7 @@ from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
 from app.services.hybrid_search_service import HybridSearchService
 from app.services.metadata_extractor_service import MetadataExtractorService
+from app.services.query_planner_service import QueryPlannerService
 from app.services.rag_service import RAGService
 from app.services.vector_search_service import VectorSearchService
 
@@ -86,11 +87,16 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         vector_search_service=search_service,
         settings=settings,
     )
+    query_planner_service = QueryPlannerService(
+        settings=settings,
+        llm_client=client,
+    )
     rag_service = RAGService(
         vector_search_service=search_service,
         chat_service=chat_service,
         settings=settings,
         hybrid_search_service=hybrid_search_service,
+        query_planner_service=query_planner_service,
     )
 
     _chat_service = chat_service

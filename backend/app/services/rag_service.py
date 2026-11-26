@@ -1,9 +1,9 @@
-"""RAG (Retrieval-Augmented Generation) service layer.
+"""OP RAG (Retrieval-Augmented Generation) service layer.
 
-Orchestrates vector similarity retrieval over workspace documents, injects sliding-window
-conversation history for multi-turn memory, builds grounded prompts with strict
-anti-hallucination constraints, calls the LLM completion service, compiles verified
-source citations, and persists conversation turns.
+Orchestrates selective hybrid query planning, batched multi-query hybrid retrieval
+with calibrated relevance floors, guaranteed Chunk #0 injection, second-stage
+multi-signal reranking, neighbor window expansion, token-budgeted context packing,
+streaming/non-streaming citation validation, and conversation persistence.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
@@ -20,13 +21,17 @@ from typing import Any, Optional
 
 import anyio
 from fastapi import HTTPException, status
+from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import defer
 
 from app.chat_service import ChatService
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory
 from app.exceptions import LLMError
 from app.llm_client import OpenAIClient
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
 from app.schemas.chat import ChatCompletionRequest, ChatMessage
 from app.schemas.rag import (
@@ -37,10 +42,17 @@ from app.schemas.rag import (
 )
 from app.services import conversation_service
 from app.services.hybrid_search_service import ALLOWED_SEARCH_MODES, HybridSearchService
+from app.services.lexical_search_service import fold_accents
+from app.services.query_planner_service import QueryPlan, QueryPlannerService
 from app.services.text_chunker import estimate_tokens
 from app.services.vector_search_service import SearchResult, VectorSearchService
 
 logger = logging.getLogger(__name__)
+
+_CITATION_BRACKET_RE = re.compile(
+    r"\[(?:Source|Fuente)\s+([0-9,\s]+)\]",
+    re.IGNORECASE,
+)
 
 
 def _format_sse_event(event: str, data: dict[str, Any]) -> str:
@@ -63,6 +75,117 @@ def _resolve_session_factory(
     return get_session_factory()
 
 
+def _stitch_chunk_texts(first: str, second: str) -> str:
+    """Join adjacent chunk texts while removing overlapping suffix/prefix seams."""
+    left = first.rstrip()
+    right = second.lstrip()
+    if not left:
+        return right
+    if not right:
+        return left
+    max_overlap = min(len(left), len(right), 400)
+    for overlap_len in range(max_overlap, 15, -1):
+        if left[-overlap_len:] == right[:overlap_len]:
+            return left + right[overlap_len:]
+    return f"{left}\n{right}"
+
+
+def validate_and_sanitize_citations(
+    text: str,
+    max_source_index: int,
+) -> tuple[str, int]:
+    """Verify every [Source N] / [Fuente N] marker against 1..max_source_index.
+
+    Out-of-range indices (< 1 or > max_source_index) are stripped and counted.
+    Multi-reference markers like [Source 1, 99] preserve valid entries ([Source 1])
+    while stripping invalid ones.
+    """
+    if not text:
+        return "", 0
+
+    stripped_count = 0
+
+    def _replace_match(match: re.Match[str]) -> str:
+        nonlocal stripped_count
+        raw_nums = re.findall(r"\d+", match.group(1))
+        valid_nums: list[int] = []
+        for token in raw_nums:
+            idx = int(token)
+            if 1 <= idx <= max_source_index:
+                if idx not in valid_nums:
+                    valid_nums.append(idx)
+            else:
+                stripped_count += 1
+
+        if not valid_nums:
+            return ""
+        return "".join(f"[Source {idx}]" for idx in valid_nums)
+
+    sanitized = _CITATION_BRACKET_RE.sub(_replace_match, text)
+    if stripped_count > 0:
+        sanitized = re.sub(r"[ \t]{2,}", " ", sanitized)
+        sanitized = re.sub(r"[ \t]+([,.;:!?])", r"\1", sanitized)
+        sanitized = sanitized.strip()
+    return sanitized, stripped_count
+
+
+class _StreamingCitationSanitizer:
+    """Lookahead buffer for SSE token streaming that sanitizes [Source N] in flight."""
+
+    def __init__(self, max_source_index: int) -> None:
+        self._max_source_index = max_source_index
+        self._buffer = ""
+        self.invalid_citations_stripped = 0
+
+    def feed(self, token: str) -> str:
+        if not token:
+            return ""
+        self._buffer += token
+        out_parts: list[str] = []
+
+        while self._buffer:
+            open_idx = self._buffer.find("[")
+            if open_idx == -1:
+                out_parts.append(self._buffer)
+                self._buffer = ""
+                break
+
+            if open_idx > 0:
+                out_parts.append(self._buffer[:open_idx])
+                self._buffer = self._buffer[open_idx:]
+
+            close_idx = self._buffer.find("]")
+            if close_idx != -1:
+                candidate = self._buffer[: close_idx + 1]
+                self._buffer = self._buffer[close_idx + 1 :]
+                cleaned, stripped = validate_and_sanitize_citations(
+                    candidate, self._max_source_index
+                )
+                self.invalid_citations_stripped += stripped
+                out_parts.append(cleaned)
+                continue
+
+            # No closing ']' yet: release buffer if clearly not a citation marker or too long
+            if "\n" in self._buffer or len(self._buffer) > 36:
+                out_parts.append(self._buffer[0])
+                self._buffer = self._buffer[1:]
+                continue
+            break
+
+        raw_out = "".join(out_parts)
+        return raw_out
+
+    def flush(self) -> str:
+        if not self._buffer:
+            return ""
+        cleaned, stripped = validate_and_sanitize_citations(
+            self._buffer, self._max_source_index
+        )
+        self.invalid_citations_stripped += stripped
+        self._buffer = ""
+        return cleaned
+
+
 class RAGService:
     """Service layer for workspace-scoped Retrieval-Augmented Generation."""
 
@@ -72,6 +195,7 @@ class RAGService:
         chat_service: Optional[ChatService] = None,
         settings: Optional[Settings] = None,
         hybrid_search_service: Optional[HybridSearchService] = None,
+        query_planner_service: Optional[QueryPlannerService] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.vector_search_service = vector_search_service or VectorSearchService()
@@ -80,6 +204,14 @@ class RAGService:
             settings=self.settings,
         )
         self._chat_service = chat_service
+        if query_planner_service is not None:
+            self.query_planner_service = query_planner_service
+        else:
+            llm_client = getattr(chat_service, "client", None) if chat_service else None
+            self.query_planner_service = QueryPlannerService(
+                settings=self.settings,
+                llm_client=llm_client,
+            )
 
     @property
     def chat_service(self) -> ChatService:
@@ -102,7 +234,7 @@ class RAGService:
             content=item["content"],
             similarity_score=float(item.get("similarity_score", 0.0)),
             chunk_index=item["chunk_index"],
-            metadata_json=item.get("metadata_json"),
+            metadata_json=dict(item["metadata_json"]) if item.get("metadata_json") else None,
             match_type=item.get("match_type"),
             combined_score=item.get("combined_score"),
             dense_score=item.get("dense_score"),
@@ -180,22 +312,95 @@ class RAGService:
             )
         return kept_reversed
 
+    @staticmethod
+    def _format_source_header(idx: int, chunk: SearchResult) -> str:
+        meta = chunk.metadata_json or {}
+        title = str(meta.get("title") or "").strip()
+        section = str(meta.get("section_heading") or "").strip()
+        page = meta.get("page_number")
+
+        parts = [f"Document: {chunk.document_name}"]
+        if title:
+            parts.append(f"Title: {title}")
+        if section:
+            parts.append(f"Section: {section}")
+        if page is not None:
+            parts.append(f"Page: {page}")
+        parts.append(f"Chunk #{chunk.chunk_index}")
+        return f"--- [Source {idx}] {' | '.join(parts)} ---"
+
+    def _pack_context_blocks(
+        self,
+        retrieved_chunks: Sequence[SearchResult | dict[str, Any]],
+        expanded_texts: dict[uuid.UUID, str] | None = None,
+    ) -> str:
+        """Format and pack context blocks within rag_max_context_tokens budget."""
+        budget = max(256, int(getattr(self.settings, "rag_max_context_tokens", 6000)))
+        normalized = [self._to_search_result(c) for c in retrieved_chunks]
+        expanded_map = expanded_texts or {}
+
+        # Track (original_idx, chunk) prioritizing Fichas first for budget allocation,
+        # while rendering final prompt blocks in natural 1..N citation order.
+        indexed_items = list(enumerate(normalized, start=1))
+        priority_order = sorted(
+            indexed_items,
+            key=lambda pair: (
+                0
+                if (
+                    pair[1].chunk_index == 0
+                    or (pair[1].metadata_json or {}).get("injected_as_ficha")
+                )
+                else 1,
+                pair[0],
+            ),
+        )
+
+        selected_blocks: dict[int, str] = {}
+        used_tokens = 0
+
+        for idx, chunk in priority_order:
+            header = self._format_source_header(idx, chunk)
+            candidate_body = expanded_map.get(chunk.chunk_id) or chunk.content
+            block = f"{header}\n{candidate_body}"
+            block_tokens = estimate_tokens(block)
+
+            if used_tokens + block_tokens <= budget:
+                selected_blocks[idx] = block
+                used_tokens += block_tokens
+                continue
+
+            # Fall back to unexpanded anchor content before dropping a source
+            if candidate_body != chunk.content:
+                anchor_block = f"{header}\n{chunk.content}"
+                anchor_tokens = estimate_tokens(anchor_block)
+                if used_tokens + anchor_tokens <= budget:
+                    selected_blocks[idx] = anchor_block
+                    used_tokens += anchor_tokens
+                    continue
+
+            # Ensure at least the first source is included (truncated cleanly) if budget was tight
+            if not selected_blocks:
+                header_tokens = estimate_tokens(header) + 4
+                remaining_chars = max(200, (budget - header_tokens) * 4)
+                selected_blocks[idx] = f"{header}\n{candidate_body[:remaining_chars]}..."
+                used_tokens = budget
+                break
+
+        ordered_blocks = [
+            selected_blocks[idx]
+            for idx in sorted(selected_blocks.keys())
+        ]
+        return "\n\n".join(ordered_blocks)
+
     def build_grounded_prompt(
         self,
         question: str,
         retrieved_chunks: Sequence[SearchResult | dict[str, Any]],
         history: list[dict[str, str]] | None = None,
+        *,
+        expanded_texts: dict[uuid.UUID, str] | None = None,
     ) -> list[ChatMessage]:
-        """Construct a grounded prompt with strict anti-hallucination rules and memory.
-
-        If retrieved_chunks is empty, instructs the LLM to state clearly that no
-        relevant information was found in the workspace documents.
-        If retrieved_chunks is present, provides formatted context sources and
-        instructs the LLM to attribute facts referencing context passages (e.g., [Source 1]).
-        When historical turns are supplied, prunes oldest turns first to stay within
-        ``chat_memory_max_tokens`` and prepends them between the system prompt and
-        the current user question in chronological order.
-        """
+        """Construct a grounded prompt with provenance headers, token budget, and memory."""
         if not retrieved_chunks:
             system_prompt = (
                 "You are an AI knowledge assistant answering questions based strictly on the "
@@ -205,23 +410,17 @@ class RAGService:
                 "documents to answer the question, and politely decline to speculate."
             )
         else:
-            context_blocks: list[str] = []
-            for idx, raw_chunk in enumerate(retrieved_chunks, start=1):
-                chunk = self._to_search_result(raw_chunk)
-                context_blocks.append(
-                    f"--- [Source {idx}] Document: {chunk.document_name} (Chunk #{chunk.chunk_index}) ---\n"
-                    f"{chunk.content}"
-                )
-            context_str = "\n\n".join(context_blocks)
-
+            context_str = self._pack_context_blocks(
+                retrieved_chunks, expanded_texts=expanded_texts
+            )
             system_prompt = (
                 "You are an AI knowledge assistant answering questions based strictly on the provided workspace context.\n"
                 "Follow these strict grounding rules:\n"
                 "1. Answer the question relying ONLY on the clear facts directly stated in the context sources below.\n"
-                "2. Attribute facts and claims using bracketed source identifiers (e.g., [Source 1], [Source 2]).\n"
-                "3. If the context does not contain enough information to fully answer the question, explain what is "
-                "known from the sources and clearly state what cannot be answered based on the provided material.\n"
-                "4. Do NOT speculate, extrapolate, or hallucinate facts that are not explicitly stated in the context sources.\n\n"
+                "2. Attribute facts and claims using bracketed source identifiers matching the provided sources (e.g., [Source 1], [Source 2]).\n"
+                "3. For multi-part or comparative questions, address each sub-question systematically and cite the matching source(s) per part.\n"
+                "4. Clearly distinguish confirmed facts from any part of the question that is NOT covered in the sources.\n"
+                "5. Do NOT speculate, extrapolate, or invent citation numbers outside the provided context sources.\n\n"
                 f"Context Sources:\n{context_str}"
             )
 
@@ -250,6 +449,194 @@ class RAGService:
         else:
             messages.append(ChatMessage(role="user", content=question))
         return messages
+
+    async def _inject_ficha_chunks(
+        self,
+        *,
+        session: AsyncSession,
+        workspace_id: uuid.UUID,
+        retrieved_chunks: list[SearchResult],
+        plan: QueryPlan,
+    ) -> tuple[list[SearchResult], bool]:
+        """Ensure Chunk #0 (Document Sheet) is included when plan.include_ficha is True."""
+        if not plan.include_ficha:
+            return retrieved_chunks, False
+
+        stmt = (
+            select(DocumentChunk, Document.filename)
+            .options(defer(DocumentChunk.embedding))
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                Document.workspace_id == workspace_id,
+                Document.status == "indexed",
+                DocumentChunk.chunk_index == 0,
+            )
+            .order_by(Document.created_at.desc())
+        )
+        rows = (await session.execute(stmt)).all()
+        if not rows:
+            return retrieved_chunks, False
+
+        matched_doc_ids = [chunk.document_id for chunk in retrieved_chunks]
+        entity_tokens = {
+            fold_accents(ent).lower()
+            for ent in plan.detected_entities
+            if ent.strip()
+        }
+
+        def _doc_priority(pair: tuple[DocumentChunk, str]) -> tuple[int, int]:
+            ch, fname = pair
+            if ch.document_id in matched_doc_ids:
+                return (0, matched_doc_ids.index(ch.document_id))
+            haystack = fold_accents(
+                f"{fname} {(ch.metadata_json or {}).get('title', '')}"
+            ).lower()
+            if entity_tokens and any(tok in haystack for tok in entity_tokens):
+                return (1, 0)
+            return (2, 0)
+
+        sorted_fichas = sorted(rows, key=_doc_priority)[:3]
+        target_ficha_ids = {ch.id for ch, _ in sorted_fichas}
+
+        updated_list: list[SearchResult] = []
+        existing_ficha_results: list[SearchResult] = []
+        body_results: list[SearchResult] = []
+
+        for chunk in retrieved_chunks:
+            if chunk.chunk_id in target_ficha_ids or chunk.chunk_index == 0:
+                meta = dict(chunk.metadata_json or {})
+                meta["injected_as_ficha"] = True
+                chunk.metadata_json = meta
+                existing_ficha_results.append(chunk)
+            else:
+                body_results.append(chunk)
+
+        existing_ids = {c.chunk_id for c in existing_ficha_results}
+        injected_missing: list[SearchResult] = []
+        for ch, fname in sorted_fichas:
+            if ch.id in existing_ids:
+                continue
+            meta = dict(ch.metadata_json or {})
+            meta["injected_as_ficha"] = True
+            injected_missing.append(
+                SearchResult(
+                    chunk_id=ch.id,
+                    document_id=ch.document_id,
+                    document_name=fname,
+                    content=ch.content,
+                    similarity_score=1.0,
+                    chunk_index=0,
+                    metadata_json=meta,
+                    match_type="hybrid",
+                    combined_score=1.0,
+                )
+            )
+
+        all_fichas = existing_ficha_results + injected_missing
+        if not all_fichas:
+            return retrieved_chunks, False
+
+        # Place Fichas cleanly at front for metadata/global queries or Top-3 without evicting body chunks
+        if plan.query_type in {"metadata_or_structure", "global_summary_or_compare"}:
+            updated_list = all_fichas + body_results
+        else:
+            # Composite or follow-up with ficha need: ensure Ficha appears within Top-3
+            updated_list = body_results[:1] + all_fichas + body_results[1:]
+
+        return updated_list, True
+
+    async def _expand_neighbor_windows(
+        self,
+        *,
+        session: AsyncSession,
+        retrieved_chunks: list[SearchResult],
+    ) -> tuple[list[SearchResult], dict[uuid.UUID, str], int]:
+        """Expand top body chunks with ±1 same-document/same-section neighbors in 1 SQL query."""
+        expand_n = max(0, int(getattr(self.settings, "rag_neighbor_expand_top_n", 4)))
+        if expand_n == 0 or not retrieved_chunks:
+            return retrieved_chunks, {}, 0
+
+        body_indices = [
+            idx
+            for idx, chunk in enumerate(retrieved_chunks)
+            if chunk.chunk_index >= 1
+        ][:expand_n]
+        if not body_indices:
+            return retrieved_chunks, {}, 0
+
+        # Request ±1 body neighbors (strictly chunk_index >= 1 so Chunk #0 is never merged into body)
+        neighbor_pairs: set[tuple[uuid.UUID, int]] = set()
+        for idx in body_indices:
+            anchor = retrieved_chunks[idx]
+            if anchor.chunk_index > 1:
+                neighbor_pairs.add((anchor.document_id, anchor.chunk_index - 1))
+            neighbor_pairs.add((anchor.document_id, anchor.chunk_index + 1))
+
+        if not neighbor_pairs:
+            return retrieved_chunks, {}, 0
+
+        stmt = (
+            select(DocumentChunk)
+            .options(defer(DocumentChunk.embedding))
+            .where(
+                tuple_(DocumentChunk.document_id, DocumentChunk.chunk_index).in_(
+                    list(neighbor_pairs)
+                )
+            )
+        )
+        neighbor_rows = list((await session.execute(stmt)).scalars().all())
+        neighbor_by_key: dict[tuple[uuid.UUID, int], DocumentChunk] = {
+            (row.document_id, row.chunk_index): row
+            for row in neighbor_rows
+            if row.chunk_index >= 1
+        }
+
+        expanded_texts: dict[uuid.UUID, str] = {}
+        merged_neighbor_keys: set[tuple[uuid.UUID, int]] = set()
+
+        for idx in body_indices:
+            anchor = retrieved_chunks[idx]
+            anchor_heading = str(
+                (anchor.metadata_json or {}).get("section_heading") or ""
+            ).strip()
+
+            window_chunks: list[tuple[int, str]] = []
+            left_key = (anchor.document_id, anchor.chunk_index - 1)
+            if anchor.chunk_index > 1 and left_key in neighbor_by_key:
+                left_row = neighbor_by_key[left_key]
+                left_heading = str(
+                    (left_row.metadata_json or {}).get("section_heading") or ""
+                ).strip()
+                if left_heading == anchor_heading:
+                    window_chunks.append((left_row.chunk_index, left_row.content))
+                    merged_neighbor_keys.add(left_key)
+
+            window_chunks.append((anchor.chunk_index, anchor.content))
+
+            right_key = (anchor.document_id, anchor.chunk_index + 1)
+            if right_key in neighbor_by_key:
+                right_row = neighbor_by_key[right_key]
+                right_heading = str(
+                    (right_row.metadata_json or {}).get("section_heading") or ""
+                ).strip()
+                if right_heading == anchor_heading:
+                    window_chunks.append((right_row.chunk_index, right_row.content))
+                    merged_neighbor_keys.add(right_key)
+
+            if len(window_chunks) > 1:
+                stitched = window_chunks[0][1]
+                for _, next_text in window_chunks[1:]:
+                    stitched = _stitch_chunk_texts(stitched, next_text)
+                expanded_texts[anchor.chunk_id] = stitched
+                meta = dict(anchor.metadata_json or {})
+                meta["neighbor_expanded"] = True
+                meta["expanded_chunk_range"] = [
+                    window_chunks[0][0],
+                    window_chunks[-1][0],
+                ]
+                anchor.metadata_json = meta
+
+        return retrieved_chunks, expanded_texts, len(merged_neighbor_keys)
 
     def _to_citations(
         self,
@@ -306,6 +693,7 @@ class RAGService:
         total_duration_ms: float,
         prompt_tokens: int,
         completion_tokens: int,
+        invalid_citations_stripped: int = 0,
     ) -> RAGMetrics:
         """Assemble validated RAGMetrics telemetry payload."""
         ret = retrieval_metrics or {}
@@ -329,6 +717,15 @@ class RAGService:
             tokens_per_second=cls._safe_non_negative_float(raw_tps),
             chunks_retrieved=max(0, int(chunks_retrieved)),
             search_mode=str(ret.get("search_mode", search_mode)),
+            query_type=str(ret.get("query_type", "factual")),
+            planner_mode=str(ret.get("planner_mode", "heuristic")),
+            sub_queries=list(ret.get("sub_queries") or []),
+            planning_ms=cls._safe_non_negative_float(ret.get("planning_ms", 0.0)),
+            candidates_retrieved=max(0, int(ret.get("candidates_retrieved", chunks_retrieved))),
+            reranked_count=max(0, int(ret.get("reranked_count", chunks_retrieved))),
+            neighbor_expanded_count=max(0, int(ret.get("neighbor_expanded_count", 0))),
+            chunk_zero_injected=bool(ret.get("chunk_zero_injected", False)),
+            invalid_citations_stripped=max(0, int(invalid_citations_stripped)),
         )
 
     async def _retrieve_chunks_with_metrics(
@@ -340,13 +737,34 @@ class RAGService:
         top_k: int,
         search_mode: str,
         score_threshold: float,
-    ) -> tuple[list[SearchResult], dict[str, Any]]:
-        """Execute hybrid retrieval and return normalized chunks plus timing metrics."""
-        if hasattr(self.hybrid_search_service, "search_with_metrics"):
+        history: list[dict[str, str]] | None = None,
+    ) -> tuple[list[SearchResult], dict[uuid.UUID, str], dict[str, Any]]:
+        """Execute query planning, multi-query hybrid retrieval, Ficha injection, and neighbor expansion."""
+        plan = await self.query_planner_service.plan(query, history=history)
+        llm_client = (
+            getattr(self._chat_service, "client", None)
+            if self._chat_service is not None
+            else None
+        )
+
+        if hasattr(self.hybrid_search_service, "search_multi_with_metrics"):
+            retrieved_raw, retrieval_metrics = (
+                await self.hybrid_search_service.search_multi_with_metrics(
+                    workspace_id=workspace_id,
+                    queries=plan.sub_queries,
+                    primary_query=plan.rewritten_query,
+                    top_k=top_k,
+                    search_mode=search_mode,
+                    score_threshold=score_threshold,
+                    llm_client=llm_client,
+                    session=session,
+                )
+            )
+        elif hasattr(self.hybrid_search_service, "search_with_metrics"):
             retrieved_raw, retrieval_metrics = (
                 await self.hybrid_search_service.search_with_metrics(
                     workspace_id=workspace_id,
-                    query=query,
+                    query=plan.rewritten_query,
                     top_k=top_k,
                     search_mode=search_mode,
                     score_threshold=score_threshold,
@@ -357,7 +775,7 @@ class RAGService:
             t_start = time.perf_counter()
             retrieved_raw = await self.hybrid_search_service.search(
                 workspace_id=workspace_id,
-                query=query,
+                query=plan.rewritten_query,
                 top_k=top_k,
                 search_mode=search_mode,
                 score_threshold=score_threshold,
@@ -370,9 +788,32 @@ class RAGService:
                 "total_retrieval_ms": max(0.0, (time.perf_counter() - t_start) * 1000.0),
                 "chunks_retrieved": len(retrieved_raw),
                 "search_mode": search_mode,
+                "candidates_retrieved": len(retrieved_raw),
+                "reranked_count": len(retrieved_raw),
             }
+
         retrieved_chunks = [self._to_search_result(item) for item in retrieved_raw]
-        return retrieved_chunks, retrieval_metrics
+        retrieved_chunks, chunk_zero_injected = await self._inject_ficha_chunks(
+            session=session,
+            workspace_id=workspace_id,
+            retrieved_chunks=retrieved_chunks,
+            plan=plan,
+        )
+        retrieved_chunks, expanded_texts, neighbor_expanded_count = (
+            await self._expand_neighbor_windows(
+                session=session,
+                retrieved_chunks=retrieved_chunks,
+            )
+        )
+
+        retrieval_metrics["query_type"] = plan.query_type
+        retrieval_metrics["planner_mode"] = plan.planner_mode
+        retrieval_metrics["sub_queries"] = list(plan.sub_queries)
+        retrieval_metrics["planning_ms"] = plan.planning_ms
+        retrieval_metrics["chunk_zero_injected"] = chunk_zero_injected
+        retrieval_metrics["neighbor_expanded_count"] = neighbor_expanded_count
+        retrieval_metrics["chunks_retrieved"] = len(retrieved_chunks)
+        return retrieved_chunks, expanded_texts, retrieval_metrics
 
     async def prepare_rag_context_with_telemetry(
         self,
@@ -391,40 +832,26 @@ class RAGService:
             )
 
         resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
-        retrieved_chunks, retrieval_metrics = await self._retrieve_chunks_with_metrics(
-            session=session,
-            workspace_id=workspace_id,
-            query=request.question,
-            top_k=request.top_k,
-            search_mode=resolved_mode,
-            score_threshold=request.score_threshold,
+        retrieved_chunks, expanded_texts, retrieval_metrics = (
+            await self._retrieve_chunks_with_metrics(
+                session=session,
+                workspace_id=workspace_id,
+                query=request.question,
+                top_k=request.top_k,
+                search_mode=resolved_mode,
+                score_threshold=request.score_threshold,
+                history=history,
+            )
         )
 
         messages = self.build_grounded_prompt(
             request.question,
             retrieved_chunks,
             history=history,
+            expanded_texts=expanded_texts,
         )
         sources = self._to_citations(retrieved_chunks)
         return sources, messages, retrieval_metrics
-
-    async def prepare_rag_context(
-        self,
-        session: AsyncSession,
-        workspace_id: uuid.UUID,
-        request: RAGQueryRequest,
-        history: list[dict[str, str]] | None = None,
-        search_mode: str | None = None,
-    ) -> tuple[list[RAGSourceCitation], list[ChatMessage]]:
-        """Validate workspace, retrieve matching chunks, and build grounded messages."""
-        sources, messages, _ = await self.prepare_rag_context_with_telemetry(
-            session=session,
-            workspace_id=workspace_id,
-            request=request,
-            history=history,
-            search_mode=search_mode,
-        )
-        return sources, messages
 
     async def prepare_rag_stream_with_telemetry(
         self,
@@ -441,7 +868,7 @@ class RAGService:
         dict[str, Any],
         float,
     ]:
-        """Prepare conversation memory, persist user message, and retrieve RAG context with telemetry."""
+        """Prepare conversation memory, persist user message idempotently, and retrieve RAG context."""
         t_pipeline_start = time.perf_counter()
         workspace = await session.get(Workspace, workspace_id)
         if workspace is None:
@@ -452,6 +879,7 @@ class RAGService:
 
         history: list[dict[str, str]] = []
         conversation = None
+        is_retry_duplicate = False
         if request.conversation_id is not None:
             conversation = await conversation_service.get_conversation_record(
                 db=session,
@@ -473,15 +901,26 @@ class RAGService:
                 conversation_id=conversation.id,
                 limit=self.settings.chat_memory_window_size,
             )
+            if (
+                history
+                and history[-1]["role"] == "user"
+                and history[-1]["content"].strip() == request.question.strip()
+            ):
+                # Retrying an interrupted/failed user turn: reuse the pending user row
+                is_retry_duplicate = True
+                history = history[:-1]
 
         resolved_mode = self._resolve_search_mode(request, search_mode=search_mode)
-        retrieved_chunks, retrieval_metrics = await self._retrieve_chunks_with_metrics(
-            session=session,
-            workspace_id=workspace_id,
-            query=request.question,
-            top_k=request.top_k,
-            search_mode=resolved_mode,
-            score_threshold=request.score_threshold,
+        retrieved_chunks, expanded_texts, retrieval_metrics = (
+            await self._retrieve_chunks_with_metrics(
+                session=session,
+                workspace_id=workspace_id,
+                query=request.question,
+                top_k=request.top_k,
+                search_mode=resolved_mode,
+                score_threshold=request.score_threshold,
+                history=history,
+            )
         )
 
         if conversation is None:
@@ -491,20 +930,20 @@ class RAGService:
                 owner_id=owner_id,
             )
 
-        await conversation_service.save_message(
-            db=session,
-            conversation_id=conversation.id,
-            role="user",
-            content=request.question,
-        )
-        # Commit before starting SSE streaming so the conversation and user turn
-        # are visible to the isolated persistence session and no transaction stays open.
+        if not is_retry_duplicate:
+            await conversation_service.save_message(
+                db=session,
+                conversation_id=conversation.id,
+                role="user",
+                content=request.question,
+            )
         await session.commit()
 
         messages = self.build_grounded_prompt(
             request.question,
             retrieved_chunks,
             history=history,
+            expanded_texts=expanded_texts,
         )
         sources = self._to_citations(retrieved_chunks)
         session_factory = _resolve_session_factory(session)
@@ -516,36 +955,6 @@ class RAGService:
             retrieval_metrics,
             t_pipeline_start,
         )
-
-    async def prepare_rag_stream(
-        self,
-        session: AsyncSession,
-        workspace_id: uuid.UUID,
-        request: RAGQueryRequest,
-        search_mode: str | None = None,
-        owner_id: uuid.UUID | None = None,
-    ) -> tuple[
-        uuid.UUID,
-        list[RAGSourceCitation],
-        list[ChatMessage],
-        async_sessionmaker[AsyncSession],
-    ]:
-        """Prepare conversation memory, persist user message, and retrieve RAG context."""
-        (
-            conversation_id,
-            sources,
-            messages,
-            session_factory,
-            _,
-            _,
-        ) = await self.prepare_rag_stream_with_telemetry(
-            session=session,
-            workspace_id=workspace_id,
-            request=request,
-            search_mode=search_mode,
-            owner_id=owner_id,
-        )
-        return conversation_id, sources, messages, session_factory
 
     def _build_chat_request(
         self,
@@ -606,6 +1015,11 @@ class RAGService:
         chat_response = await self.chat_service.complete(chat_request)
         t_llm_end = time.perf_counter()
 
+        sanitized_answer, stripped_citations = validate_and_sanitize_citations(
+            chat_response.message,
+            max_source_index=len(sources),
+        )
+
         llm_generation_ms = max(0.0, (t_llm_end - t_llm_start) * 1000.0)
         total_duration_ms = max(0.0, (t_llm_end - t_pipeline_start) * 1000.0)
         prompt_tokens = (
@@ -616,9 +1030,9 @@ class RAGService:
         )
         completion_tokens = (
             getattr(chat_response.usage, "completion_tokens", None)
-            or estimate_tokens(chat_response.message)
+            or estimate_tokens(sanitized_answer)
             if chat_response.usage is not None
-            else estimate_tokens(chat_response.message)
+            else estimate_tokens(sanitized_answer)
         )
         resolved_mode = str(
             retrieval_metrics.get("search_mode")
@@ -633,6 +1047,7 @@ class RAGService:
             total_duration_ms=total_duration_ms,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            invalid_citations_stripped=stripped_citations,
         )
 
         if request.conversation_id is not None:
@@ -648,7 +1063,7 @@ class RAGService:
                 db=session,
                 conversation_id=request.conversation_id,
                 role="assistant",
-                content=chat_response.message,
+                content=sanitized_answer,
                 citations=citations_payload or None,
                 metrics=metrics_payload,
             )
@@ -659,7 +1074,7 @@ class RAGService:
             )
 
         return RAGResponse(
-            answer=chat_response.message,
+            answer=sanitized_answer,
             sources=sources,
             model=chat_response.model,
             usage=chat_response.usage,
@@ -730,7 +1145,7 @@ class RAGService:
         retrieval_metrics: dict[str, Any] | None = None,
         pipeline_start: float | None = None,
     ) -> AsyncGenerator[str, None]:
-        """Yield SSE frames for pre-retrieved RAG sources, streamed LLM tokens, and telemetry metrics."""
+        """Yield SSE frames for sources, citation-validated streamed tokens, and telemetry metrics."""
         token_stream: Any = None
         t_pipeline_start = (
             pipeline_start if pipeline_start is not None else time.perf_counter()
@@ -740,6 +1155,8 @@ class RAGService:
             (retrieval_metrics or {}).get("search_mode")
             or self._resolve_search_mode(request)
         )
+        sanitizer = _StreamingCitationSanitizer(max_source_index=len(sources))
+
         try:
             sources_payload = [source.model_dump(mode="json") for source in sources]
             yield _format_sse_event("sources", {"sources": sources_payload})
@@ -753,11 +1170,24 @@ class RAGService:
                 if t_first_token is None:
                     t_first_token = time.perf_counter()
                 token_count += 1
-                accumulated_tokens.append(token)
-                yield _format_sse_event("token", {"token": token})
+                cleaned_chunk = sanitizer.feed(token)
+                if cleaned_chunk:
+                    accumulated_tokens.append(cleaned_chunk)
+                    yield _format_sse_event("token", {"token": cleaned_chunk})
+
+            tail = sanitizer.flush()
+            if tail:
+                accumulated_tokens.append(tail)
+                yield _format_sse_event("token", {"token": tail})
 
             t_stream_end = time.perf_counter()
             full_response = "".join(accumulated_tokens)
+            # Final pass to keep spacing clean if an invalid marker sat at a chunk seam
+            full_response, extra_stripped = validate_and_sanitize_citations(
+                full_response, max_source_index=len(sources)
+            )
+            total_stripped = sanitizer.invalid_citations_stripped + extra_stripped
+
             ttft_ms = (
                 (t_first_token - t_pipeline_start) * 1000.0
                 if t_first_token is not None
@@ -779,19 +1209,29 @@ class RAGService:
                 total_duration_ms=total_duration_ms,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                invalid_citations_stripped=total_stripped,
             )
             metrics_payload = rag_metrics.model_dump(mode="json")
 
             if conversation_id is not None:
                 factory = session_factory or get_session_factory()
-                await self._persist_stream_completion(
-                    session_factory=factory,
-                    conversation_id=conversation_id,
-                    assistant_content=full_response,
-                    citations_payload=sources_payload,
-                    user_prompt=user_prompt if user_prompt is not None else request.question,
-                    metrics=metrics_payload,
-                )
+                try:
+                    await self._persist_stream_completion(
+                        session_factory=factory,
+                        conversation_id=conversation_id,
+                        assistant_content=full_response,
+                        citations_payload=sources_payload,
+                        user_prompt=user_prompt if user_prompt is not None else request.question,
+                        metrics=metrics_payload,
+                    )
+                except (asyncio.CancelledError, GeneratorExit):
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Failed to persist completed RAG stream for conversation %s; "
+                        "continuing to emit metrics and done frames.",
+                        conversation_id,
+                    )
 
             yield _format_sse_event("metrics", metrics_payload)
             yield _format_sse_event("done", {"finish_reason": "stop"})

@@ -45,6 +45,15 @@ EXPECTED_METRIC_KEYS = {
     "tokens_per_second",
     "chunks_retrieved",
     "search_mode",
+    "query_type",
+    "planner_mode",
+    "sub_queries",
+    "planning_ms",
+    "candidates_retrieved",
+    "reranked_count",
+    "neighbor_expanded_count",
+    "chunk_zero_injected",
+    "invalid_citations_stripped",
 }
 
 
@@ -273,6 +282,14 @@ class TestRAGStreamingTelemetry:
         assert validated.tokens_per_second >= 0.0
         assert validated.chunks_retrieved >= 1
         assert validated.search_mode == "hybrid"
+        assert validated.query_type == "factual"
+        assert validated.planner_mode == "heuristic"
+        assert isinstance(validated.sub_queries, list) and len(validated.sub_queries) >= 1
+        assert validated.planning_ms >= 0.0
+        assert validated.candidates_retrieved >= validated.reranked_count >= 1
+        assert validated.neighbor_expanded_count >= 0
+        assert isinstance(validated.chunk_zero_injected, bool)
+        assert validated.invalid_citations_stripped >= 0
 
         # Verify persisted ChatMessage.metrics column in DB
         stmt = (
@@ -353,6 +370,14 @@ class TestRAGStreamingTelemetry:
         assert metrics.prompt_tokens == 45
         assert metrics.completion_tokens == 9
         assert metrics.total_tokens == 54
+        assert metrics.query_type == "factual"
+        assert metrics.planner_mode == "heuristic"
+        assert metrics.sub_queries == ["How tall is Olympus Mons?"]
+        assert metrics.planning_ms >= 0.0
+        assert metrics.candidates_retrieved >= metrics.reranked_count >= 1
+        assert metrics.neighbor_expanded_count >= 0
+        assert metrics.chunk_zero_injected is False
+        assert metrics.invalid_citations_stripped == 0
 
         conv_detail = (await async_client.get(f"/conversations/{conv_id}")).json()
         assert conv_detail["messages"][1]["metrics"] == data["metrics"]
@@ -364,6 +389,10 @@ class TestRAGStreamingTelemetry:
                 "lexical_retrieval_ms": -4.5,
                 "rerank_ms": float("inf"),
                 "total_retrieval_ms": -1.0,
+                "planning_ms": float("nan"),
+                "candidates_retrieved": -3,
+                "reranked_count": -1,
+                "neighbor_expanded_count": -2,
                 "search_mode": "hybrid",
             },
             chunks_retrieved=2,
@@ -373,6 +402,7 @@ class TestRAGStreamingTelemetry:
             total_duration_ms=float("inf"),
             prompt_tokens=-5,
             completion_tokens=10,
+            invalid_citations_stripped=-4,
         )
         dumped = rag_metrics.model_dump(mode="json")
         serialized = json.dumps(dumped, allow_nan=False)
@@ -381,7 +411,12 @@ class TestRAGStreamingTelemetry:
         assert dumped["lexical_retrieval_ms"] == 0.0
         assert dumped["rerank_ms"] == 0.0
         assert dumped["total_retrieval_ms"] == 0.0
+        assert dumped["planning_ms"] == 0.0
         assert dumped["ttft_ms"] == 0.0
         assert dumped["total_duration_ms"] == 0.0
         assert dumped["prompt_tokens"] == 0
+        assert dumped["candidates_retrieved"] == 0
+        assert dumped["reranked_count"] == 0
+        assert dumped["neighbor_expanded_count"] == 0
+        assert dumped["invalid_citations_stripped"] == 0
         assert dumped["tokens_per_second"] >= 0.0
