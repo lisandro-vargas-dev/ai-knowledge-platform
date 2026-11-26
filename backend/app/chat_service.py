@@ -69,9 +69,9 @@ class ChatService:
         usage: UsageInfo | None = None
         if completion.usage:
             usage = UsageInfo(
-                prompt_tokens=completion.usage.prompt_tokens,
-                completion_tokens=completion.usage.completion_tokens,
-                total_tokens=completion.usage.total_tokens,
+                prompt_tokens=getattr(completion.usage, "prompt_tokens", None) or 0,
+                completion_tokens=getattr(completion.usage, "completion_tokens", None) or 0,
+                total_tokens=getattr(completion.usage, "total_tokens", None) or 0,
             )
 
         return ChatCompletionResponse(

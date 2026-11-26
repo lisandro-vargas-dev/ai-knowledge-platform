@@ -70,7 +70,7 @@ vi.mock('../services/documentApi', async (importOriginal) => {
   };
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
+describe('AI Knowledge Platform Frontend — Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -112,7 +112,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
     expect(apiClient.checkHealth).toHaveBeenCalledTimes(2);
   });
 
-  it('displays "Backend Online" when /health returns Milestone 14 "healthy" diagnostic payload', async () => {
+  it('displays "Backend Online" when /health returns "healthy" diagnostic payload', async () => {
     vi.mocked(apiClient.checkHealth).mockResolvedValueOnce({
       status: 'healthy',
       version: '1.0.0',
@@ -415,7 +415,7 @@ describe('AI Knowledge Platform Frontend — Milestone 3 Integration', () => {
   });
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integration', () => {
+describe('AI Knowledge Platform Frontend — SSE Streaming Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -549,7 +549,7 @@ describe('AI Knowledge Platform Frontend — Milestone 8 SSE Streaming Integrati
   });
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistence', () => {
+describe('AI Knowledge Platform Frontend — Conversation Persistence', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -695,7 +695,7 @@ describe('AI Knowledge Platform Frontend — Milestone 9 Conversation Persistenc
   });
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citations', () => {
+describe('AI Knowledge Platform Frontend — Hybrid Search & Citations', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -790,7 +790,7 @@ describe('AI Knowledge Platform Frontend — Milestone 10 Hybrid Search & Citati
   });
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & Chunk Inspector', () => {
+describe('AI Knowledge Platform Frontend — Document Management & Chunk Inspector', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -970,7 +970,7 @@ describe('AI Knowledge Platform Frontend — Milestone 11 Document Management & 
   });
 });
 
-describe('AI Knowledge Platform Frontend — Milestone 13 Auth Flow & Tenant Reset', () => {
+describe('AI Knowledge Platform Frontend — Auth Flow & Tenant Reset', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();

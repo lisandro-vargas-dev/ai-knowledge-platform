@@ -176,11 +176,52 @@ class LexicalSearchService:
             if token and token not in self.stopwords
         ]
 
+    @classmethod
+    def build_searchable_text(
+        cls,
+        chunk: DocumentChunk,
+        filename: str | None = None,
+    ) -> str:
+        """Build contextual search text for lexical indexing.
+
+        Prepends:
+        `Documento: {filename} | Título: {title} | Autor: {authors} | Sección: {section}\n\n{chunk_text}`
+        if contextual metadata is present, or returns chunk.content as-is.
+        """
+        content = chunk.content or ""
+        meta = chunk.metadata_json or {}
+
+        doc_filename = (
+            filename
+            or meta.get("filename")
+            or getattr(getattr(chunk, "document", None), "filename", None)
+        )
+        title = meta.get("title") or meta.get("document_title")
+        authors = meta.get("authors") or meta.get("document_authors")
+        section = meta.get("section_heading") or meta.get("section")
+
+        parts: list[str] = []
+        if doc_filename:
+            parts.append(f"Documento: {doc_filename}")
+        if title:
+            parts.append(f"Título: {title}")
+        if authors:
+            parts.append(f"Autor: {authors}")
+        if section:
+            parts.append(f"Sección: {section}")
+
+        if parts:
+            header = " | ".join(parts)
+            if not content.startswith(header):
+                return f"{header}\n\n{content}"
+        return content
+
     def rank_chunks(
         self,
         query: str,
         chunks: list[DocumentChunk],
         top_k: int = 10,
+        doc_names: dict[Any, str] | None = None,
     ) -> list[tuple[DocumentChunk, float]]:
         """Score and rank matching chunks using Okapi BM25 descending by score."""
         if top_k <= 0 or not chunks:
@@ -191,7 +232,13 @@ class LexicalSearchService:
             return []
 
         tokenized_docs: list[list[str]] = [
-            self.tokenize(chunk.content or "") for chunk in chunks
+            self.tokenize(
+                self.build_searchable_text(
+                    chunk,
+                    doc_names.get(chunk.document_id) if doc_names else None,
+                )
+            )
+            for chunk in chunks
         ]
         num_docs = len(chunks)
         total_length = sum(len(tokens) for tokens in tokenized_docs)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import uuid
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
@@ -12,7 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.exceptions import LLMTimeoutError
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.workspace import Workspace
 from app.routers.documents import MAX_UPLOAD_SIZE_BYTES
+from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
 from tests.test_text_extractor import _make_sample_pdf
 
@@ -441,3 +444,131 @@ class TestDocumentCascadeDeletion:
             )
         ).scalar_one()
         assert chunks_count == 0
+
+
+class TestDocumentServiceEmbeddingEnrichment:
+    """Validates contextual document header injection for embeddings while keeping DB content clean."""
+
+    async def test_ingest_document_injects_document_prefix_to_embeddings_but_persists_clean_content(
+        self, db_session: AsyncSession
+    ) -> None:
+        ws = Workspace(name="Enrichment WS")
+        db_session.add(ws)
+        await db_session.flush()
+
+        mock_embedding_service = MagicMock(spec=EmbeddingService)
+        captured_texts: list[str] = []
+
+        async def fake_generate_embeddings(texts: list[str], **kwargs):
+            captured_texts.extend(texts)
+            return [[0.1] * 1536 for _ in texts]
+
+        mock_embedding_service.generate_embeddings = AsyncMock(side_effect=fake_generate_embeddings)
+
+        from app.services.metadata_extractor_service import MetadataExtractorService
+        fallback_extractor = MetadataExtractorService()
+        fallback_extractor._get_llm_client = lambda: None
+
+        doc_service = DocumentService(
+            embedding_service=mock_embedding_service,
+            metadata_extractor=fallback_extractor,
+        )
+
+        content = b"Este es el contenido original del chunk sin prefijos."
+        filename = "La_Fabrica_Educativa.txt"
+        doc = await doc_service.ingest_document(
+            workspace_id=ws.id,
+            filename=filename,
+            content=content,
+            session=db_session,
+        )
+
+        assert doc.status == "indexed"
+
+        # Now we have 2 chunks: Chunk #0 (ficha) + Chunk #1 (body)
+        assert len(captured_texts) == 2
+
+        # All embedding texts should contain the document filename prefix
+        for text in captured_texts:
+            assert f"Documento: {filename}" in text
+
+        # Verify SQLite has clean body content without the prefix
+        db_chunks = (
+            await db_session.execute(
+                select(DocumentChunk)
+                .where(DocumentChunk.document_id == doc.id)
+                .order_by(DocumentChunk.chunk_index.asc())
+            )
+        ).scalars().all()
+
+        assert len(db_chunks) == 2
+
+        # Chunk #0 is the ficha
+        assert db_chunks[0].chunk_index == 0
+        assert "Ficha del documento" in db_chunks[0].content
+
+        # Chunk #1 is the body — must be clean
+        assert db_chunks[1].chunk_index == 1
+        assert db_chunks[1].content == "Este es el contenido original del chunk sin prefijos."
+        assert not db_chunks[1].content.startswith("Documento:")
+
+    async def test_ingest_documents_batch_injects_document_prefix_to_embeddings_and_persists_clean(
+        self, db_session: AsyncSession
+    ) -> None:
+        ws = Workspace(name="Batch Enrichment WS")
+        db_session.add(ws)
+        await db_session.flush()
+
+        mock_embedding_service = MagicMock(spec=EmbeddingService)
+        captured_texts: list[str] = []
+
+        async def fake_generate_embeddings(texts: list[str], **kwargs):
+            captured_texts.extend(texts)
+            return [[0.1] * 1536 for _ in texts]
+
+        mock_embedding_service.generate_embeddings = AsyncMock(side_effect=fake_generate_embeddings)
+
+        from app.services.metadata_extractor_service import MetadataExtractorService
+        fallback_extractor = MetadataExtractorService()
+        fallback_extractor._get_llm_client = lambda: None
+
+        doc_service = DocumentService(
+            embedding_service=mock_embedding_service,
+            metadata_extractor=fallback_extractor,
+        )
+
+        files = [
+            ("file_alpha.txt", b"Contenido de archivo alfa."),
+            ("file_beta.txt", b"Contenido de archivo beta."),
+        ]
+        results = await doc_service.ingest_documents(
+            workspace_id=ws.id,
+            files=files,
+            session=db_session,
+        )
+
+        assert len(results) == 2
+        # Each file now generates 2 embedding texts (ficha + body)
+        assert len(captured_texts) == 4
+
+        # Each file's embedding texts should contain the filename
+        file_alpha_texts = [t for t in captured_texts if "file_alpha.txt" in t]
+        file_beta_texts = [t for t in captured_texts if "file_beta.txt" in t]
+        assert len(file_alpha_texts) == 2
+        assert len(file_beta_texts) == 2
+
+        # Verify SQLite has clean body content for both
+        for doc, _, _ in results:
+            db_chunks = (
+                await db_session.execute(
+                    select(DocumentChunk)
+                    .where(DocumentChunk.document_id == doc.id)
+                    .order_by(DocumentChunk.chunk_index.asc())
+                )
+            ).scalars().all()
+            assert len(db_chunks) == 2  # ficha + body
+            # Chunk #0 is ficha
+            assert "Ficha del documento" in db_chunks[0].content
+            # Chunk #1 is clean body
+            assert not db_chunks[1].content.startswith("Documento:")
+            assert not db_chunks[1].content.startswith("Ficha")

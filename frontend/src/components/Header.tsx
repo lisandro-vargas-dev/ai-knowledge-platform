@@ -101,7 +101,7 @@ export const Header: React.FC<HeaderProps> = ({
               AI Knowledge Platform
             </h1>
             <p className="text-xs text-slate-400">
-              Milestone 13 — JWT Authentication, RBAC &amp; Multi-Tenant Workspace RAG
+              JWT Authentication, RBAC &amp; Multi-Tenant Workspace RAG
             </p>
           </div>
         </div>

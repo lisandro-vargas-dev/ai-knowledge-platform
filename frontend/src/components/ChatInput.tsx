@@ -85,7 +85,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           )}
         </form>
         <div className="mt-1.5 flex justify-between items-center text-[10px] text-slate-500 px-1">
-          <span>AI Knowledge Platform — Milestone 9</span>
+          <span>AI Knowledge Platform</span>
           <span>Shift+Enter for newline</span>
         </div>
       </div>

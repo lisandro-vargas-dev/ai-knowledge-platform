@@ -26,7 +26,7 @@ class RAGQueryRequest(BaseModel):
         description="Optional conversation UUID for persistent multi-turn memory.",
     )
     top_k: int = Field(
-        default=5,
+        default=8,
         ge=1,
         le=20,
         description="Maximum number of context chunks to retrieve.",

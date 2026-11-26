@@ -93,3 +93,49 @@ class TestTextExtractor:
 
         with pytest.raises(EmptyDocumentError):
             self.extractor.extract("only_nuls.md", b"\x00\x00\x00")
+
+    def test_normalize_text_removes_isolated_page_numbers(self) -> None:
+        """Isolated Arabic and Roman page numbers should be filtered out."""
+        text = (
+            "ii\n\n"
+            "La Fabrica Educativa y el Operador\n\n"
+            "15\n\n"
+            "Jorge Lopez Lafuente\n\n"
+            "- 023 -\n\n"
+            "– iv –\n\n"
+            "Final paragraph content."
+        )
+        normalized = self.extractor.normalize_text(text, is_pdf=True)
+        assert "ii" not in normalized.split()
+        assert "15" not in normalized.split()
+        assert "023" not in normalized
+        assert "iv" not in normalized.split()
+        assert "La Fabrica Educativa y el Operador" in normalized
+        assert "Jorge Lopez Lafuente" in normalized
+        assert "Final paragraph content." in normalized
+
+    def test_normalize_text_joins_hard_line_breaks_and_fixes_punctuation(self) -> None:
+        """Hard line breaks within sentences are joined and loose punctuation is corrected."""
+        raw_text = (
+            "La Fabrica Educativa y el\n"
+            "Operador\n"
+            "Jorge Lopez Lafuente • Founder , Jala Group\n\n"
+            "Primer parrafo con una oracion\n"
+            "partida por el ancho de pagina .\n\n"
+            "Segundo parrafo independiente ."
+        )
+        normalized = self.extractor.normalize_text(raw_text, is_pdf=True)
+        assert "La Fabrica Educativa y el Operador" in normalized
+        assert "Founder, Jala Group" in normalized
+        assert "ancho de pagina." in normalized
+        assert "Segundo parrafo independiente." in normalized
+        # Paragraph break preserved
+        assert "\n\n" in normalized
+        # Single newline within paragraph was joined
+        assert "La Fabrica Educativa y el\nOperador" not in normalized
+
+    def test_extract_pdf_drops_pages_with_only_page_numbers(self) -> None:
+        """A page containing solely a page number (e.g. 'ii') yields no empty section."""
+        pdf_bytes = _make_sample_pdf("ii")
+        with pytest.raises(EmptyDocumentError, match="PDF document contains no extractable text"):
+            self.extractor.extract("page_number_only.pdf", pdf_bytes)

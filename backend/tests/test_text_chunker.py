@@ -73,3 +73,109 @@ class TestTextChunker:
         assert chunks[1].chunk_index == 1
         assert chunks[0].metadata.get("page_number") == 1
         assert chunks[-1].metadata.get("page_number") == 2
+
+    def test_micro_chunk_consolidation_at_beginning_merges_forward(self) -> None:
+        """Micro-chunk at the start of document merges forward into subsequent chunk."""
+        chunker = TextChunker(chunk_size=500, chunk_overlap=50, min_chunk_chars=120)
+        sections = [
+            ExtractedSection(
+                content="La Fabrica Educativa y el Operador\nJorge Lopez Lafuente • Founder, Jala Group",
+                metadata={"page_number": 1},
+            ),  # ~78 characters (< 120)
+            ExtractedSection(
+                content=(
+                    "Indice del contenido: Capitulo 1 Fundamentos de la educacion productiva. "
+                    "Capitulo 2 El modelo de la Fabrica de Software y formacion dual en Bolivia. "
+                    "Capitulo 3 Expansion hacia la industria tecnologica global."
+                ),
+                metadata={"page_number": 2},
+            ),  # ~225 characters
+        ]
+
+        chunks = chunker.chunk_sections(sections)
+
+        assert len(chunks) == 1
+        assert chunks[0].chunk_index == 0
+        assert "Jorge Lopez Lafuente" in chunks[0].content
+        assert "Indice del contenido" in chunks[0].content
+        assert chunks[0].char_count == len(chunks[0].content)
+        assert chunks[0].metadata.get("page_number") == 1
+
+    def test_micro_chunk_consolidation_in_middle_merges_forward(self) -> None:
+        """Micro-chunk in the middle merges forward into the following chunk."""
+        chunker = TextChunker(chunk_size=500, chunk_overlap=50, min_chunk_chars=120)
+        sections = [
+            ExtractedSection(
+                content=(
+                    "Capitulo 1: Introduccion detallada al ecosistema y la mision institucional "
+                    "con alcance regional y formacion intensiva de nuevo talento."
+                ),
+                metadata={"page_number": 1},
+            ),
+            ExtractedSection(
+                content="Nota breve.",
+                metadata={"page_number": 2},
+            ),  # 11 chars (< 120)
+            ExtractedSection(
+                content=(
+                    "Capitulo 2: Metodologias de aprendizaje practico en proyectos reales de "
+                    "desarrollo con mentoria personalizada en la empresa de software."
+                ),
+                metadata={"page_number": 3},
+            ),
+        ]
+
+        chunks = chunker.chunk_sections(sections)
+
+        assert len(chunks) == 2
+        assert chunks[0].chunk_index == 0
+        assert chunks[1].chunk_index == 1
+        assert "Nota breve." in chunks[1].content
+        assert "Capitulo 2" in chunks[1].content
+
+    def test_micro_chunk_consolidation_at_end_merges_backward(self) -> None:
+        """Trailing micro-chunk at the end of the document merges backward into previous chunk."""
+        chunker = TextChunker(chunk_size=500, chunk_overlap=50, min_chunk_chars=120)
+        sections = [
+            ExtractedSection(
+                content=(
+                    "Capitulo final: Conclusiones y recomendaciones para la transformacion de la educacion superior en la era digital."
+                ),
+                metadata={"page_number": 10},
+            ),
+            ExtractedSection(
+                content="Fin del tomo.",
+                metadata={"page_number": 11},
+            ),  # 13 chars (< 120)
+        ]
+
+        chunks = chunker.chunk_sections(sections)
+
+        assert len(chunks) == 1
+        assert chunks[0].chunk_index == 0
+        assert "Capitulo final" in chunks[0].content
+        assert "Fin del tomo." in chunks[0].content
+        assert chunks[0].char_count == len(chunks[0].content)
+
+    def test_micro_chunk_consolidation_sequential_indices(self) -> None:
+        """Consolidated chunks must always maintain consecutive indices 0..N-1 without gaps."""
+        chunker = TextChunker(chunk_size=500, chunk_overlap=50, min_chunk_chars=120)
+        sections = [
+            ExtractedSection(content="Intro corta.", metadata={"page": 1}),  # 12 chars -> merges forward
+            ExtractedSection(
+                content="Parrafo solido numero uno con suficiente extension de caracteres para superar el umbral minimo configurado.",
+                metadata={"page": 2},
+            ),
+            ExtractedSection(content="Intermedio.", metadata={"page": 3}),  # 11 chars -> merges forward
+            ExtractedSection(
+                content="Parrafo solido numero dos con suficiente extension de caracteres para superar el umbral minimo configurado.",
+                metadata={"page": 4},
+            ),
+            ExtractedSection(content="Outro corto.", metadata={"page": 5}),  # 12 chars -> merges backward
+        ]
+
+        chunks = chunker.chunk_sections(sections)
+
+        assert len(chunks) == 2
+        for expected_idx, chunk in enumerate(chunks):
+            assert chunk.chunk_index == expected_idx

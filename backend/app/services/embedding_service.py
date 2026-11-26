@@ -11,7 +11,7 @@ import hashlib
 import logging
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import openai
 
@@ -107,20 +107,51 @@ class EmbeddingService:
             ]
 
         assert self._client is not None
+        create_kwargs: dict[str, Any] = {
+            "input": texts,
+            "model": resolved_model,
+        }
+        if self._settings.embedding_send_dimensions:
+            create_kwargs["dimensions"] = expected_dim
+
         try:
-            response = await self._client.embeddings.create(
-                input=texts,
-                model=resolved_model,
-            )
+            response = await self._client.embeddings.create(**create_kwargs)
         except Exception as exc:
             raise map_openai_exception(exc, operation="embedding generation") from exc
 
-        # Sort items by index to guarantee input ordering
-        sorted_data = sorted(response.data, key=lambda item: item.index)
+        # Sort items by index to guarantee input ordering, handling None values gracefully
+        data_items = getattr(response, "data", None) or []
+
+        def _resolve_item_index(pair: tuple[int, Any]) -> int:
+            fallback_idx, item = pair
+            idx = getattr(item, "index", None)
+            return idx if isinstance(idx, int) else fallback_idx
+
+        sorted_data = [
+            item
+            for _, item in sorted(
+                enumerate(data_items),
+                key=_resolve_item_index,
+            )
+        ]
+
+        if getattr(response, "usage", None) is not None:
+            usage = response.usage
+            prompt_tokens = getattr(usage, "prompt_tokens", None) or 0
+            total_tokens = getattr(usage, "total_tokens", None) or 0
+            logger.debug(
+                "Embedding usage: prompt_tokens=%d, total_tokens=%d",
+                prompt_tokens,
+                total_tokens,
+            )
+
         embeddings: list[list[float]] = []
 
         for item in sorted_data:
-            vec = list(item.embedding)
+            raw_vec = getattr(item, "embedding", None)
+            if raw_vec is None:
+                raise LLMError("Provider returned an empty or missing embedding vector.")
+            vec = list(raw_vec)
             if len(vec) != expected_dim:
                 raise LLMError(
                     f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."

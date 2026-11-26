@@ -16,6 +16,11 @@ from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
 from app.schemas.document import DocumentChunkItemRead, DocumentChunksResponse
 from app.services.embedding_service import EmbeddingService
+from app.services.metadata_extractor_service import (
+    DocumentMetadata,
+    MetadataExtractorService,
+    build_ficha_text,
+)
 from app.services.text_chunker import ChunkItem, TextChunker
 from app.services.text_extractor import (
     CorruptedDocumentError,
@@ -35,17 +40,22 @@ class DocumentService:
         extractor: Optional[TextExtractor] = None,
         chunker: Optional[TextChunker] = None,
         embedding_service: Optional[EmbeddingService] = None,
+        metadata_extractor: Optional[MetadataExtractorService] = None,
     ) -> None:
         self.extractor = extractor or TextExtractor()
         self.chunker = chunker or TextChunker()
         self.embedding_service = embedding_service or EmbeddingService()
+        self.metadata_extractor = metadata_extractor or MetadataExtractorService()
 
     def _extract_and_chunk(
         self,
         filename: str,
         content: bytes,
-    ) -> Tuple[str, List[ChunkItem]]:
-        """Validate file type, extract readable text, and split into chunks."""
+    ) -> Tuple[str, List[ChunkItem], str, dict[str, Any]]:
+        """Validate file type, extract readable text, and split into chunks.
+
+        Returns (file_type, chunks, full_text, native_metadata).
+        """
         try:
             file_type = self.extractor.get_file_type(filename)
             sections = self.extractor.extract(filename, content)
@@ -76,7 +86,78 @@ class DocumentService:
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Document contains no extractable text.",
             )
-        return file_type, chunks
+
+        # Collect full text and native metadata for metadata extraction
+        full_text = "\n\n".join(s.content for s in sections)
+        native_metadata: dict[str, Any] = {}
+        if file_type == "pdf":
+            try:
+                import io
+                import pypdf
+                reader = pypdf.PdfReader(io.BytesIO(content))
+                pdf_info = reader.metadata
+                if pdf_info:
+                    if getattr(pdf_info, "title", None):
+                        native_metadata["title"] = pdf_info.title
+                    if getattr(pdf_info, "author", None):
+                        native_metadata["author"] = pdf_info.author
+            except Exception:
+                pass
+
+        return file_type, chunks, full_text, native_metadata
+
+    @staticmethod
+    def _build_enriched_text(
+        filename: str,
+        metadata: DocumentMetadata,
+        chunk: ChunkItem,
+    ) -> str:
+        """Build contextually enriched text for embedding and lexical indexing.
+
+        Prepends document-level context (filename, title, author) and
+        section heading to the chunk content. This enriched text is used
+        only for embedding generation and search indexing — the stored
+        DocumentChunk.content remains clean.
+        """
+        parts = [f"Documento: {filename}"]
+        if metadata.title:
+            parts.append(f"Título: {metadata.title}")
+        if metadata.authors:
+            parts.append(f"Autor: {metadata.authors}")
+        section = chunk.metadata.get("section_heading", "")
+        if section:
+            parts.append(f"Sección: {section}")
+        header = " | ".join(parts)
+        return f"{header}\n\n{chunk.content}"
+
+    @staticmethod
+    def _make_ficha_chunk(filename: str, metadata: DocumentMetadata) -> ChunkItem:
+        """Create a ChunkItem for Chunk #0 (Ficha del Documento)."""
+        ficha_text = build_ficha_text(filename, metadata)
+        word_count = len(ficha_text.split())
+        return ChunkItem(
+            chunk_index=0,
+            content=ficha_text,
+            char_count=len(ficha_text),
+            token_count=max(1, word_count),
+            metadata={
+                "chunk_type": "ficha",
+                "filename": filename,
+                "title": metadata.title,
+                "authors": metadata.authors,
+                "organizations_and_mentions": metadata.organizations_and_mentions,
+                "document_type": metadata.document_type,
+                "date_or_location": metadata.date_or_location,
+                "summary": metadata.summary,
+            },
+        )
+
+    @staticmethod
+    def _shift_chunks(chunks: List[ChunkItem], offset: int = 1) -> List[ChunkItem]:
+        """Shift chunk indices by the given offset."""
+        for chunk in chunks:
+            chunk.chunk_index += offset
+        return chunks
 
     async def ingest_document(
         self,
@@ -93,7 +174,21 @@ class DocumentService:
                 detail=f"Workspace '{workspace_id}' not found.",
             )
 
-        file_type, chunks = self._extract_and_chunk(filename, content)
+        file_type, chunks, full_text, native_metadata = self._extract_and_chunk(filename, content)
+
+        # Extract metadata and build Chunk #0 (Ficha del Documento)
+        metadata = await self.metadata_extractor.extract(
+            filename, full_text, native_metadata,
+        )
+        ficha_chunk = self._make_ficha_chunk(filename, metadata)
+        self._shift_chunks(chunks, offset=1)
+        for chunk in chunks:
+            chunk.metadata["filename"] = filename
+            if metadata.title:
+                chunk.metadata["title"] = metadata.title
+            if metadata.authors:
+                chunk.metadata["authors"] = metadata.authors
+        all_chunks = [ficha_chunk] + chunks
 
         # Create document record only after text extraction & chunking succeed
         document = Document(
@@ -106,9 +201,12 @@ class DocumentService:
         await session.flush()
         await session.refresh(document)
 
-        chunk_texts = [item.content for item in chunks]
+        texts_to_embed = [
+            self._build_enriched_text(document.filename, metadata, item)
+            for item in all_chunks
+        ]
         try:
-            embeddings = await self.embedding_service.generate_embeddings(chunk_texts)
+            embeddings = await self.embedding_service.generate_embeddings(texts_to_embed)
         except Exception as exc:
             logger.error(
                 "Embedding generation failed for document '%s': %s",
@@ -128,12 +226,12 @@ class DocumentService:
                 document_id=document.id,
                 chunk_index=item.chunk_index,
                 content=item.content,
-                char_count=item.char_count,
-                token_count=item.token_count,
+                char_count=item.char_count or len(item.content),
+                token_count=item.token_count or (max(1, len(item.content.split())) if item.content else 0),
                 metadata_json=item.metadata,
                 embedding=embeddings[i] if i < len(embeddings) else None,
             )
-            for i, item in enumerate(chunks)
+            for i, item in enumerate(all_chunks)
         ]
         session.add_all(chunk_models)
         document.status = "indexed"
@@ -158,19 +256,35 @@ class DocumentService:
             )
 
         # Phase 1: Validate, extract, and chunk every file before DB writes or LLM calls
-        prepared: List[Tuple[str, str, int, List[ChunkItem]]] = []
+        prepared: List[Tuple[str, str, int, List[ChunkItem], str, dict[str, Any]]] = []
         for filename, content in files:
-            file_type, chunks = self._extract_and_chunk(filename, content)
-            prepared.append((filename, file_type, len(content), chunks))
+            file_type, chunks, full_text, native_metadata = self._extract_and_chunk(filename, content)
+            prepared.append((filename, file_type, len(content), chunks, full_text, native_metadata))
 
-        # Phase 2: Generate embeddings for all files before inserting DB rows
+        # Phase 2: Extract metadata, build ficha chunks, generate embeddings
         embedded_batches: List[
-            Tuple[str, str, int, List[ChunkItem], List[List[float]]]
+            Tuple[str, str, int, List[ChunkItem], List[List[float]], DocumentMetadata]
         ] = []
-        for filename, file_type, size_bytes, chunks in prepared:
-            chunk_texts = [item.content for item in chunks]
+        for filename, file_type, size_bytes, chunks, full_text, native_metadata in prepared:
+            metadata = await self.metadata_extractor.extract(
+                filename, full_text, native_metadata,
+            )
+            ficha_chunk = self._make_ficha_chunk(filename, metadata)
+            self._shift_chunks(chunks, offset=1)
+            for chunk in chunks:
+                chunk.metadata["filename"] = filename
+                if metadata.title:
+                    chunk.metadata["title"] = metadata.title
+                if metadata.authors:
+                    chunk.metadata["authors"] = metadata.authors
+            all_chunks = [ficha_chunk] + chunks
+
+            texts_to_embed = [
+                self._build_enriched_text(filename, metadata, item)
+                for item in all_chunks
+            ]
             try:
-                embeddings = await self.embedding_service.generate_embeddings(chunk_texts)
+                embeddings = await self.embedding_service.generate_embeddings(texts_to_embed)
             except Exception as exc:
                 logger.error(
                     "Embedding generation failed during multi-file upload for '%s': %s",
@@ -183,11 +297,11 @@ class DocumentService:
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Document chunk embedding generation failed for '{filename}': {exc}",
                 ) from exc
-            embedded_batches.append((filename, file_type, size_bytes, chunks, embeddings))
+            embedded_batches.append((filename, file_type, size_bytes, all_chunks, embeddings, metadata))
 
         # Phase 3: Persist all documents and chunks atomically
         results: List[Tuple[Document, int, int]] = []
-        for filename, file_type, size_bytes, chunks, embeddings in embedded_batches:
+        for filename, file_type, size_bytes, all_chunks, embeddings, metadata in embedded_batches:
             document = Document(
                 workspace_id=workspace_id,
                 filename=filename,
@@ -203,12 +317,12 @@ class DocumentService:
                     document_id=document.id,
                     chunk_index=item.chunk_index,
                     content=item.content,
-                    char_count=item.char_count,
-                    token_count=item.token_count,
+                    char_count=item.char_count or len(item.content),
+                    token_count=item.token_count or (max(1, len(item.content.split())) if item.content else 0),
                     metadata_json=item.metadata,
                     embedding=embeddings[i] if i < len(embeddings) else None,
                 )
-                for i, item in enumerate(chunks)
+                for i, item in enumerate(all_chunks)
             ]
             session.add_all(chunk_models)
             await session.flush()

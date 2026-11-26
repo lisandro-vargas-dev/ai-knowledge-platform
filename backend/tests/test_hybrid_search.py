@@ -396,8 +396,8 @@ class TestHybridSearchAPIEndpoint:
         assert res_lexical.status_code == 200
         lex_data = res_lexical.json()
         assert lex_data["search_mode"] == "lexical"
-        assert len(lex_data["results"]) == 1
-        assert lex_data["results"][0]["document_name"] == "apollo.txt"
+        assert len(lex_data["results"]) >= 1
+        assert all(r["document_name"] == "apollo.txt" for r in lex_data["results"])
         assert lex_data["results"][0]["match_type"] == "lexical"
         assert lex_data["results"][0]["lexical_score"] > 0.0
 

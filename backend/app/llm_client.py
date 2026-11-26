@@ -273,11 +273,14 @@ class OpenAIClient:
 
         # Log usage when the provider includes it.
         if response.usage:
+            prompt_tokens = getattr(response.usage, "prompt_tokens", None) or 0
+            completion_tokens = getattr(response.usage, "completion_tokens", None) or 0
+            total_tokens = getattr(response.usage, "total_tokens", None) or 0
             logger.info(
                 "Usage — prompt: %d, completion: %d, total: %d tokens",
-                response.usage.prompt_tokens,
-                response.usage.completion_tokens,
-                response.usage.total_tokens,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
             )
 
         return response

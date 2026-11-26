@@ -58,7 +58,7 @@ export const MessageList: React.FC<MessageListProps> = ({
             <div className="text-left text-xs text-slate-400 bg-slate-950/70 p-3 rounded-lg border border-slate-800/80 flex items-start gap-2.5">
               <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <span className="font-semibold text-slate-300">Milestone 9 — Persistent Multi-turn RAG:</span>
+                <span className="font-semibold text-slate-300">Persistent Multi-turn RAG:</span>
                 <p className="text-[11px] leading-normal text-slate-400">
                   Select a workspace to stream grounded RAG answers with sliding-window multi-turn memory, persisted conversation threads, and historical source citations.
                 </p>

@@ -231,6 +231,7 @@ class HybridSearchService:
                 query=query,
                 chunks=chunks,
                 top_k=top_k,
+                doc_names=doc_names,
             )
             lexical_retrieval_ms = (time.perf_counter() - t_lexical_start) * 1000.0
             formatted_lexical: list[dict[str, Any]] = []
@@ -297,6 +298,7 @@ class HybridSearchService:
             query=query,
             chunks=chunks,
             top_k=candidate_k,
+            doc_names=doc_names,
         )
         lexical_retrieval_ms = (time.perf_counter() - t_lexical_start) * 1000.0
 

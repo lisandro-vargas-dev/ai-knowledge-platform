@@ -8,12 +8,15 @@ or a .env file, never hard-coded.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 
 SCHEMA_EMBEDDING_DIMENSIONS = 1536
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+_REPO_ROOT = _BACKEND_DIR.parent
 
 
 class Settings(BaseSettings):
@@ -92,6 +95,10 @@ class Settings(BaseSettings):
             "database schema dimension (1536); changing EMBEDDING_DIMENSIONS "
             "requires a corresponding Alembic schema migration."
         ),
+    )
+    embedding_send_dimensions: bool = Field(
+        default=True,
+        description="Send explicit dimensions parameter to the embeddings endpoint.",
     )
 
     # --- Conversation Memory ---
@@ -184,6 +191,11 @@ class Settings(BaseSettings):
         """Uppercase alias for lexical_weight."""
         return self.lexical_weight
 
+    @property
+    def EMBEDDING_SEND_DIMENSIONS(self) -> bool:
+        """Uppercase alias for embedding_send_dimensions."""
+        return self.embedding_send_dimensions
+
     @field_validator("embedding_dimensions")
     @classmethod
     def validate_embedding_dimensions(cls, value: int) -> int:
@@ -197,7 +209,12 @@ class Settings(BaseSettings):
         return value
 
     model_config = {
-        "env_file": ".env",
+        "env_file": (
+            str(_REPO_ROOT / ".env"),
+            str(_BACKEND_DIR / ".env"),
+            ".env",
+            "backend/.env",
+        ),
         "env_file_encoding": "utf-8",
         "extra": "ignore",
     }

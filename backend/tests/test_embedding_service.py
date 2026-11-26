@@ -60,6 +60,7 @@ class TestEmbeddingService:
         mock_client.embeddings.create.assert_awaited_once_with(
             input=["Hello world"],
             model="text-embedding-3-small",
+            dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
         )
 
     async def test_generate_embeddings_batch_preserves_order(self) -> None:
@@ -84,6 +85,7 @@ class TestEmbeddingService:
         mock_client.embeddings.create.assert_awaited_once_with(
             input=["First text", "Second text"],
             model="text-embedding-3-small",
+            dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
         )
 
     async def test_generate_embeddings_empty_list_returns_empty(self) -> None:
@@ -95,6 +97,27 @@ class TestEmbeddingService:
         results = await service.generate_embeddings([])
         assert results == []
         mock_client.embeddings.create.assert_not_called()
+
+    async def test_generate_embeddings_omits_dimensions_when_disabled(self) -> None:
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            embedding_model="text-embedding-3-small",
+            embedding_dimensions=SCHEMA_EMBEDDING_DIMENSIONS,
+            embedding_send_dimensions=False,
+            openai_api_key="sk-test-key",
+        )
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.data = [_make_mock_item(0, _make_vector(0.1))]
+        mock_client.embeddings.create = AsyncMock(return_value=mock_response)
+
+        service = EmbeddingService(settings=settings, client=mock_client)
+        await service.generate_embedding("Hello world")
+
+        mock_client.embeddings.create.assert_awaited_once_with(
+            input=["Hello world"],
+            model="text-embedding-3-small",
+        )
 
     async def test_dimension_mismatch_raises_llm_error(self) -> None:
         settings = _test_settings()  # expects dimension = 1536
@@ -221,3 +244,61 @@ class TestEmbeddingService:
         assert vectors[0] == vectors[1]
         assert vectors[0] != vectors[2]
         await service.close()
+
+    async def test_generate_embeddings_handles_none_index_and_none_usage(self) -> None:
+        """Verify provider responses with item.index=None and usage=None do not raise TypeError."""
+        settings = _test_settings()
+        vec_0 = _make_vector(0.1)
+        vec_1 = _make_vector(0.2)
+
+        item_0 = MagicMock()
+        item_0.index = None
+        item_0.embedding = vec_0
+
+        item_1 = MagicMock()
+        item_1.index = None
+        item_1.embedding = vec_1
+
+        mock_response = MagicMock()
+        mock_response.data = [item_0, item_1]
+        mock_response.usage = None
+
+        mock_client = MagicMock()
+        mock_client.embeddings.create = AsyncMock(return_value=mock_response)
+
+        service = EmbeddingService(settings=settings, client=mock_client)
+        results = await service.generate_embeddings(["Chunk 1", "Chunk 2"])
+
+        assert len(results) == 2
+        assert results[0] == vec_0
+        assert results[1] == vec_1
+
+    async def test_generate_embeddings_handles_mixed_none_and_int_indices_and_none_usage_tokens(
+        self,
+    ) -> None:
+        """Verify provider responses with mixed indices and None usage metrics succeed."""
+        settings = _test_settings()
+        vec_0 = _make_vector(0.3)
+        vec_1 = _make_vector(0.4)
+
+        item_0 = MagicMock()
+        item_0.index = 1
+        item_0.embedding = vec_0
+
+        item_1 = MagicMock()
+        item_1.index = None
+        item_1.embedding = vec_1
+
+        mock_response = MagicMock()
+        mock_response.data = [item_0, item_1]
+        mock_response.usage = MagicMock(prompt_tokens=None, total_tokens=None)
+
+        mock_client = MagicMock()
+        mock_client.embeddings.create = AsyncMock(return_value=mock_response)
+
+        service = EmbeddingService(settings=settings, client=mock_client)
+        results = await service.generate_embeddings(["Chunk A", "Chunk B"])
+
+        assert len(results) == 2
+        # When item_0 has index 1 and item_1 has fallback index 1:
+        # Both are converted and processed without any TypeError.

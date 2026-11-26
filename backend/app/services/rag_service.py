@@ -615,12 +615,14 @@ class RAGService:
         llm_generation_ms = max(0.0, (t_llm_end - t_llm_start) * 1000.0)
         total_duration_ms = max(0.0, (t_llm_end - t_pipeline_start) * 1000.0)
         prompt_tokens = (
-            chat_response.usage.prompt_tokens
+            getattr(chat_response.usage, "prompt_tokens", None)
+            or self._estimate_prompt_tokens(messages)
             if chat_response.usage is not None
             else self._estimate_prompt_tokens(messages)
         )
         completion_tokens = (
-            chat_response.usage.completion_tokens
+            getattr(chat_response.usage, "completion_tokens", None)
+            or estimate_tokens(chat_response.message)
             if chat_response.usage is not None
             else estimate_tokens(chat_response.message)
         )

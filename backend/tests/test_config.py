@@ -41,6 +41,8 @@ class TestSettings:
         assert settings.jwt_algorithm == "HS256"
         assert settings.jwt_access_token_expire_minutes == 1440
         assert len(settings.jwt_secret_key) >= 16
+        assert settings.embedding_send_dimensions is True
+        assert settings.EMBEDDING_SEND_DIMENSIONS is True
 
     def test_env_override(self, monkeypatch) -> None:
         """Settings should pick up values from environment variables."""
@@ -51,6 +53,7 @@ class TestSettings:
         monkeypatch.setenv("OPENAI_MAX_TOKENS", "2048")
         monkeypatch.setenv("OPENAI_TEMPERATURE", "0.3")
         monkeypatch.setenv("DEBUG", "true")
+        monkeypatch.setenv("EMBEDDING_SEND_DIMENSIONS", "false")
         monkeypatch.setenv("CHAT_MEMORY_WINDOW_SIZE", "25")
         monkeypatch.setenv("CHAT_MEMORY_MAX_TOKENS", "3500")
         monkeypatch.setenv("HYBRID_SEARCH_ENABLED", "false")
@@ -71,6 +74,8 @@ class TestSettings:
         assert settings.openai_max_tokens == 2048
         assert settings.openai_temperature == 0.3
         assert settings.debug is True
+        assert settings.embedding_send_dimensions is False
+        assert settings.EMBEDDING_SEND_DIMENSIONS is False
         assert settings.chat_memory_window_size == 25
         assert settings.CHAT_MEMORY_WINDOW_SIZE == 25
         assert settings.chat_memory_max_tokens == 3500
@@ -120,3 +125,19 @@ class TestSettings:
 
         with pytest.raises(ValidationError):
             Settings(_env_file=None, chat_memory_max_tokens=0)  # type: ignore[call-arg]
+
+    def test_env_file_loading_from_repo_or_backend(self, tmp_path, monkeypatch) -> None:
+        """Settings should locate and load .env from configured locations."""
+        env_content = (
+            "OPENAI_MODEL=gemini-custom-model\n"
+            "EMBEDDING_SEND_DIMENSIONS=true\n"
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text(env_content, encoding="utf-8")
+
+        monkeypatch.delenv("OPENAI_MODEL", raising=False)
+        monkeypatch.delenv("EMBEDDING_SEND_DIMENSIONS", raising=False)
+
+        cfg = Settings(_env_file=str(env_file))  # type: ignore[call-arg]
+        assert cfg.openai_model == "gemini-custom-model"
+        assert cfg.embedding_send_dimensions is True
