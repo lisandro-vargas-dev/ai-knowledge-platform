@@ -117,14 +117,19 @@ class OpenAIClient:
 
         sources = _MOCK_SOURCE_PATTERN.findall(system_text)
         if sources:
+            from app.services.lexical_search_service import DEFAULT_STOPWORDS, fold_accents
+
+            folded_q = fold_accents(q_lower).lower()
             query_terms = {
                 word
-                for word in re.findall(r"\w+", q_lower)
-                if len(word) >= 3 and word not in _MOCK_STOPWORDS
+                for word in re.findall(r"\w+", folded_q)
+                if len(word) >= 3
+                and word not in _MOCK_STOPWORDS
+                and word not in DEFAULT_STOPWORDS
             }
             ranked_sources: list[tuple[int, str, str]] = []
             for label, body in sources:
-                body_words = set(re.findall(r"\w+", body.lower()))
+                body_words = set(re.findall(r"\w+", fold_accents(body).lower()))
                 overlap = len(query_terms & body_words)
                 ranked_sources.append((overlap, label, body.strip()))
             ranked_sources.sort(key=lambda item: item[0], reverse=True)
